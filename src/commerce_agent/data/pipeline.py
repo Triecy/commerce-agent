@@ -39,6 +39,7 @@ from commerce_agent.common.logging import configure_logging
 from commerce_agent.data.canonicalize import ItemRow, interaction_records, read_items
 from commerce_agent.data.download import fetch, sha256_of
 from commerce_agent.data.profile import read_ratings_csv
+from commerce_agent.data.revision import SchemaRevisionError, check_revision, current_revision
 from commerce_agent.data.simulate_inventory import (
     InventoryConfig,
     SimulatedStock,
@@ -49,7 +50,7 @@ from commerce_agent.data.split import Interaction, Split, k_core, leave_last_out
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_REVISION = "0001"
+SCHEMA_REVISION = "0001"  # oldest migration `make data` needs
 
 
 class DataCheckError(RuntimeError):
@@ -230,13 +231,10 @@ async def load_database(
 ) -> dict[str, dict[str, int]]:
     conn = await asyncpg.connect(dsn, timeout=connect_timeout_s, command_timeout=command_timeout_s)
     try:
-        revision = None
-        if await conn.fetchval("SELECT to_regclass('alembic_version')") is not None:
-            revision = await conn.fetchval("SELECT version_num FROM alembic_version")
-        if revision != SCHEMA_REVISION:
-            raise DataCheckError(
-                f"schema revision is {revision!r}, expected {SCHEMA_REVISION!r}; run `make migrate`"
-            )
+        try:
+            check_revision(await current_revision(conn), SCHEMA_REVISION)
+        except SchemaRevisionError as exc:
+            raise DataCheckError(str(exc)) from exc
         inserted: dict[str, int] = {}
         async with conn.transaction():
             users = sorted({x.user_id for x in rows})
