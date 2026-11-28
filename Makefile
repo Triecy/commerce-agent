@@ -5,7 +5,7 @@ SHELL := /bin/bash
 UV      ?= uv
 COMPOSE := docker compose -f deploy/compose.yml --env-file .env --profile core
 
-.PHONY: help install up down ps logs stack-check test lint typecheck fmt audit profile-categories test-integration migrate data data-reset eval-e1 check require-docker
+.PHONY: help install up down ps logs stack-check test lint typecheck fmt audit profile-categories test-integration migrate data data-reset chunks eval-e1 eval-e3 llm-spend check require-docker
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n", $$1, $$2}'
@@ -67,9 +67,20 @@ data-reset: .env ## Drop all P1 tables and rebuild them from scratch (destroys l
 	$(UV) run alembic downgrade base
 	$(MAKE) data
 
+chunks: migrate ## P3/FR-K1: select reviews, chunk, embed (bge-small, CPU) and load item_chunks; idempotent
+	@test -f data/processed/video_games/test.csv.gz || { echo "No P1 outputs; run 'make up && make data' first."; exit 1; }
+	$(UV) run --locked --group ml python -m commerce_agent.rag.build
+
 eval-e1: ## P2/E1: tune on validation, test once, write docs/results/e1/<commit>/ (no LLM)
 	@test -f data/processed/video_games/test.csv.gz || { echo "No P1 outputs; run 'make up && make data' first."; exit 1; }
 	$(UV) run --locked --group ml python -m commerce_agent.rec.eval.e1
+
+eval-e3: ## P3/E3: retrieval ablation (FTS / dense / hybrid / +cross-encoder, chunking, top-k); no LLM
+	@test -f docs/results/p3-chunk-stats.json || { echo "No chunks; run 'make chunks' first."; exit 1; }
+	$(UV) run --locked --group ml python -m commerce_agent.rag.eval.e3
+
+llm-spend: ## Actual LLM spend per experiment vs the ADR-0006 caps (reads docs/results/llm-spend.jsonl)
+	$(UV) run python -m commerce_agent.common.llm.spend
 
 profile-categories: ## P1: profile candidate Amazon categories (downloads ~570 MB to data/raw)
 	$(UV) run python -m commerce_agent.data.profile --with-meta --out docs/results/p1-category-profiling.json

@@ -8,6 +8,7 @@ dependency group and are imported lazily; unit tests and CI use :class:`HashingE
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib
 import json
@@ -53,6 +54,42 @@ def _normalize(vectors: npt.NDArray[Any]) -> FloatMatrix:
     return out
 
 
+def import_sentence_transformers() -> Any:
+    try:
+        return importlib.import_module("sentence_transformers")
+    except ImportError as exc:  # pragma: no cover - depends on the environment
+        raise RuntimeError(
+            "sentence-transformers is not installed; run `uv sync --group ml`"
+        ) from exc
+
+
+def realign_parameters(module: Any) -> int:
+    """Copy every parameter and buffer of a torch module into freshly allocated memory.
+
+    Some Hugging Face checkpoints are memory-mapped from safetensors at addresses that are
+    not even 4-byte aligned. On macOS 13 with torch 2.11 (Accelerate BLAS), float32 GEMM on
+    such buffers returned ``inf`` for finite inputs once a batch had about 21 rows or more:
+    the cross-encoder scored every non-trivial text as NaN (found in E3, P3a). A clone is
+    aligned and gives correct results. Returns how many tensors were misaligned.
+    """
+    misaligned = 0
+    for tensor in [*module.parameters(), *module.buffers()]:
+        if tensor.data_ptr() % 64:
+            misaligned += 1
+        tensor.data = tensor.data.clone()
+    return misaligned
+
+
+@functools.lru_cache(maxsize=4)
+def _load_model(name: str, revision: str, device: str, max_seq_length: int) -> Any:
+    """Load once per process: query-time encoding must not pay the load cost again."""
+    module = import_sentence_transformers()
+    model = module.SentenceTransformer(name, revision=revision, device=device)
+    model.max_seq_length = max_seq_length
+    realign_parameters(model)
+    return model
+
+
 @dataclass(frozen=True, slots=True)
 class SentenceTransformerEncoder:
     """``sentence-transformers`` model on CPU; needs ``uv sync --group ml``."""
@@ -72,16 +109,7 @@ class SentenceTransformerEncoder:
         return DEFAULT_DIM if self.model_name == DEFAULT_MODEL else -1
 
     def encode(self, texts: Sequence[str]) -> FloatMatrix:
-        try:
-            module = importlib.import_module("sentence_transformers")
-        except ImportError as exc:  # pragma: no cover - depends on the environment
-            raise RuntimeError(
-                "sentence-transformers is not installed; run `uv sync --group ml`"
-            ) from exc
-        model = module.SentenceTransformer(
-            self.model_name, revision=self.revision, device=self.device
-        )
-        model.max_seq_length = self.max_seq_length
+        model = _load_model(self.model_name, self.revision, self.device, self.max_seq_length)
         vectors = model.encode(
             list(texts),
             batch_size=self.batch_size,
