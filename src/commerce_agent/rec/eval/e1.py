@@ -24,10 +24,6 @@ import hashlib
 import itertools
 import json
 import logging
-import os
-import platform
-import subprocess
-import sys
 import time
 from collections import Counter
 from collections.abc import Iterator, Sequence
@@ -47,6 +43,9 @@ from commerce_agent.common.embedding import (
 from commerce_agent.common.logging import configure_logging
 from commerce_agent.data.canonicalize import ItemRow, read_items
 from commerce_agent.data.split import Interaction
+from commerce_agent.experiments.runinfo import git as _git
+from commerce_agent.experiments.runinfo import machine as _machine
+from commerce_agent.experiments.runinfo import sha256_file as _sha256
 from commerce_agent.rec.data import (
     Catalog,
     FloatArray,
@@ -747,57 +746,6 @@ def render_report(result: dict[str, Any], meta: dict[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------- CLI
-
-
-def _git(*args: str) -> str:
-    try:
-        out = subprocess.run(  # noqa: S603
-            ["git", *args],  # noqa: S607
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return out.stdout.strip()
-
-
-def _machine() -> dict[str, Any]:
-    cpu = platform.processor()
-    if sys.platform == "darwin":
-        cpu = _sysctl("machdep.cpu.brand_string") or cpu
-        mem = int(_sysctl("hw.memsize") or 0)
-    else:
-        mem = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    summary = f"{cpu}, {os.cpu_count()} cores, {mem / 2**30:.0f} GiB RAM, {platform.platform()}"
-    return {
-        "cpu": cpu,
-        "cores": os.cpu_count(),
-        "memory_bytes": mem,
-        "platform": platform.platform(),
-        "python": platform.python_version(),
-        "numpy": np.__version__,
-        "summary": summary,
-    }
-
-
-def _sysctl(name: str) -> str:
-    try:
-        out = subprocess.run(  # noqa: S603
-            ["/usr/sbin/sysctl", "-n", name],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return out.stdout.strip()
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 DID_NOT_WORK_PATH = Path("docs/results/e1/did-not-work.md")

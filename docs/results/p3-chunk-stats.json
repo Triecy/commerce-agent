@@ -1,0 +1,66 @@
+{
+  "chunks": {
+    "kind": {
+      "by_kind": {
+        "description": 18796,
+        "features": 25532,
+        "review": 126938,
+        "title": 25612
+      },
+      "chars": {
+        "max": 93558,
+        "median": 503,
+        "p90": 2183
+      },
+      "chunks": 196878,
+      "items": 25612
+    },
+    "window": {
+      "by_kind": {
+        "window": 369834
+      },
+      "chars": {
+        "max": 2030,
+        "median": 671,
+        "p90": 757
+      },
+      "chunks": 369834,
+      "items": 25612
+    }
+  },
+  "dataset": "amazon2023/Video_Games",
+  "encoder": "BAAI/bge-small-en-v1.5@5c38ec7c405ec4b44b94cc5a9bb96e735b38267a:seq256",
+  "items": 25612,
+  "review_selection": {
+    "eligible_reviews": 2321807,
+    "items_with_eligible_low_rated": 22554,
+    "items_with_fewer_than_cap": 595,
+    "items_with_selected_low_rated": 22554,
+    "items_with_selected_reviews": 25600,
+    "mean_rating": {
+      "eligible": 3.857,
+      "selected": 3.6205
+    },
+    "median_year": {
+      "eligible": 2017.25,
+      "selected": 2016.38
+    },
+    "reviews_for_catalog_items": 3955684,
+    "selected_reviews": 126938,
+    "selected_with_zero_helpful_votes": 13440,
+    "share_rating_le_2": {
+      "eligible": 0.2153,
+      "selected": 0.2741
+    }
+  },
+  "review_selection_sha256": "46f9f70ec805f021fbbef8b42995621cb1e943acc2fec43006e6214559e0b70f",
+  "rule": {
+    "low_rated_guarantee": true,
+    "low_rating": 2.0,
+    "min_review_chars": 100,
+    "order": "helpful_vote desc, timestamp desc, user_id",
+    "review_cap": 5,
+    "window_stride": 90,
+    "window_words": 120
+  }
+}
