@@ -2,7 +2,7 @@
 
 | Item | Value |
 |---|---|
-| Version | v0.7.5 (Baseline, approved by the owner; scope refocused on depth, ADR-0011; all ADRs in §12 are Accepted) |
+| Version | v0.7.6 (Baseline, approved by the owner; scope refocused on depth, ADR-0011; all ADRs in §12 are Accepted) |
 | Date | 2026-11-25 |
 | Upstream | `bcefghj/multi-agent-ecommerce-system` @ main (2 commits; cloned, Python implementation reviewed) |
 | Project name | Commerce Agent (repository `commerce-agent`; Python package `commerce_agent`) |
@@ -74,6 +74,8 @@ Supporting, kept lean: orchestration (FR-O*), marketing copy (FR-M*), experiment
 3. Related decisions are recorded as ADRs.
 4. One `make` command reproduces the result from a clean checkout.
 5. Requirement statuses in this spec are updated (☐ / ◐ / ☑).
+
+**Exception to item 4 for evaluations whose inputs contain review text (E4, E5 pilot; ADR-0015, owner decision 2026-11-26).** Their questions, retrieved chunks and LLM cache cannot be committed (§5.4), and a re-generation without the cache costs money and is not byte-identical. For these, item 4 is met by: (a) committed scored records with IDs and numbers only, from which `make eval-e4-report` recomputes every table and confidence interval on a clean checkout; and (b) `make eval-e4` replaying the full pipeline from the owner's local cache, with a budget-guarded re-run for missing entries. Reports state this limitation.
 
 ---
 
@@ -185,6 +187,7 @@ V4  Hardened (Phases 7–8)
 | DB | PostgreSQL 16 + `pgvector` (ADR-0003); SQLAlchemy 2 (async) + Alembic | Single transactional store; vector search can be combined with SQL filters |
 | Cache / features | Redis 7 | ZSET sliding-window features, cache, idempotency keys |
 | Messaging | Apache Kafka (KRaft, single node) (ADR-0005); `aiokafka` | |
+| Reranker | Local cross-encoder `cross-encoder/ms-marco-MiniLM-L6-v2` (Apache-2.0, pinned revision, CPU; ADR-0014) | Zero API cost; trained on MS MARCO (non-commercial terms) |
 | Embedding | Local `sentence-transformers`: `BAAI/bge-small-en-v1.5` (verified in P2: MIT, 384 dims; pinned revision, CPU; optional `ml` dependency group; ADR-0012) | Zero API cost, reproducible |
 | LLM | A thin in-house abstraction `LLMClient` (FR-O7); default implementation is the native Claude API (`anthropic` SDK / `langchain-anthropic`); Ollama can be swapped in during development; an on-disk prompt→response cache is enabled for evaluation (ADR-0006) | Never commit any key |
 | Observability | OpenTelemetry (traces, incl. Kafka header propagation), Prometheus, Grafana, structured logs | |
@@ -288,11 +291,11 @@ Download scripts carry versions and checksums; `make data` is idempotent; every 
 ### 6.3 RAG (FR-K)
 | ID | Requirement | Acceptance | Status |
 |---|---|---|---|
-| FR-K1 | Ingestion: chunking strategy (title / description / features / reviews as separate kinds), metadata | Chunking is replayable; chunk counts match the data card | ☐ |
-| FR-K2 | Hybrid retrieval: Postgres FTS + vectors, RRF fusion, SQL filters on category / price | E3 ablation runs | ☐ |
-| FR-K3 | Cross-encoder rerank stage (local model), evaluated as an ablation arm in E3 | E3 reports the gain (or lack of it) and the latency cost versus hybrid-only | ☐ |
+| FR-K1 | Ingestion: chunking strategy (title / description / features / reviews as separate kinds), metadata | Chunking is replayable; chunk counts match the data card | ☑ |
+| FR-K2 | Hybrid retrieval: Postgres FTS + vectors, RRF fusion, SQL filters on category / price | E3 ablation runs | ☑ |
+| FR-K3 | Cross-encoder rerank stage (local model), evaluated as an ablation arm in E3 | E3 reports the gain (or lack of it) and the latency cost versus hybrid-only | ☑ |
 | FR-K4 | Grounded answers: claims must carry `citations[chunk_id]`; `abstained=true` when evidence is insufficient | Contract test: 100% abstention on no-evidence queries (on the test set) | ☐ |
-| FR-K5 | Evaluation set (≥ 150 questions, ~20% unanswerable) + metrics: Recall@k, MRR, faithfulness, citation precision, abstention correctness | E3, E4 reports | ☐ |
+| FR-K5 | Evaluation set (≥ 150 questions, ~20% unanswerable) + metrics: Recall@k, MRR, faithfulness, citation precision, abstention correctness | E3, E4 reports | ◐ |
 | FR-K6 | **Citation verification**: after generation, check that every cited `chunk_id` was actually retrieved and that each claim is supported by its cited text (overlap check at serving time, judge in evaluation); unsupported claims are removed, or the answer abstains | Unit + contract tests with injected bad citations; E4 reports citation precision with and without verification | ☐ |
 | FR-K7 | **Error analysis**: every failed evaluation item is labeled with a failure type (retrieval miss, correct chunk ranked too low, hallucination, wrong abstention, other) | E4 report contains failure-type counts and at least 5 worked examples | ☐ |
 | FR-K8 | **Prompt-injection robustness**: retrieved review text is untrusted data (delimited, never treated as instructions); a small adversarial set of reviews containing instructions is part of the evaluation | Test: answers do not follow injected instructions; E4 reports the pass rate | ☐ |
@@ -306,7 +309,7 @@ Download scripts carry versions and checksums; `make data` is idempotent; every 
 | FR-O4 | The degradation ladder (§7.2) can be triggered by config / faults; `degraded[]` in the response lists the reasons | Verified in E8 | ☐ |
 | FR-O5 | A single-agent baseline (same LLM + all tools, no Router) coexists with the multi-agent workflow behind one interface | E5 can compare them | ☐ |
 | FR-O6 | Router: structured output + rule-based fallback; constraint-extraction accuracy evaluated on a labeled set | Report includes accuracy | ☐ |
-| FR-O7 | `LLMClient` abstraction: unified `complete()` / structured-output interface; implementations for Claude, Ollama and Fake; built-in hooks for timeout / retry / circuit breaker, token and cost metering, and an on-disk response cache; business code must not import vendor SDKs directly | Unit test: the three implementations are interchangeable; CI uses only Fake; re-running an evaluation hits the cache with 0 real calls | ☐ |
+| FR-O7 | `LLMClient` abstraction: unified `complete()` / structured-output interface; implementations for Claude, Ollama and Fake; built-in hooks for timeout / retry / circuit breaker, token and cost metering, and an on-disk response cache; business code must not import vendor SDKs directly | Unit test: the three implementations are interchangeable; CI uses only Fake; re-running an evaluation hits the cache with 0 real calls | ☑ |
 
 ### 6.5 Inventory (FR-I)
 | ID | Requirement | Acceptance | Status |
@@ -373,7 +376,7 @@ Download scripts carry versions and checksums; `make data` is idempotent; every 
 | NFR-1 | Reproducibility | Same commit + seed + data version gives identical evaluation results (LLM evaluations use the response cache) | ☐ |
 | NFR-2 | Performance targets (hypotheses, calibrated in P8) | Flow R p95 ≤ 300 ms / p99 ≤ 600 ms (stub LLM, specified machine); Flow Q p95 ≤ 8 s (real LLM) | ☐ |
 | NFR-3 | Correctness | 0 oversells; 0 lost events; 0 duplicate side effects on duplicate delivery | ☐ |
-| NFR-4 | Cost | Before each evaluation run, estimate LLM cost and compare it with the remaining budget, refusing to run if it would exceed it. Total evaluation budget USD 110 (P2 budget review, ADR-0006; was USD 30) with per-experiment caps: E4 48, E5 pilot 50, FR-O6 2, FR-M 2, development 8. Actual spend is metered per run and the budget is reviewed again at the end of P3 | ☐ |
+| NFR-4 | Cost | Before each evaluation run, estimate LLM cost and compare it with the remaining budget, refusing to run if it would exceed it. Total evaluation budget USD 110 (P2 budget review, ADR-0006; was USD 30) with per-experiment caps: E4 48, E5 pilot 50, FR-O6 2, FR-M 2, development 8. Actual spend is metered per run and the budget is reviewed again at the end of P3 | ◐ |
 | NFR-5 | Security baseline | Secrets only via environment variables; CORS allow-list; Pydantic validation on inputs; dependency scanning | ☐ |
 | NFR-6 | Quality | Unit coverage ≥ 80% for core modules (resilience, inventory, events, experiments); `ruff` / `mypy` pass | ☐ |
 | NFR-7 | Documentation | README, `architecture.md`, `data-card.md`, `results/` reports, ≥ 6 ADRs | ☐ |
@@ -527,6 +530,9 @@ Already deferred (§3): P6 / V3, Retailrocket, E9, E2 / FR-R4, Dashboard, Milvus
 | 0010 | New empty repository `commerce-agent`, **not a fork of the upstream**; borrow ideas only, credit it in `NOTICE`, copy none of its code or docs (the upstream has no LICENSE file, see §2.4). Re-evaluate if the upstream later adds a license | Accepted (confirmed by the owner) |
 | 0011 | Depth over breadth: five deep items (§1.6) carry the project, with a Definition of Done that gates every phase. Backend / distributed patterns are the flagship, and RAG is also deep (FR-K6–K8 added, cross-encoder FR-K3 restored as an E3 arm). Deferred: P6 / V3, Retailrocket, E2 / FR-R4, E9 / FR-X5, Dashboard FR-B4. Reduced: E5 to a pilot, E6 to V1 vs V2 | Accepted (owner confirmed) |
 | 0012 | Recommendation baselines and the E1 protocol: popularity / co-visitation / content embedding (title, features, description; never reviews) / weighted RRF; explainable feature-weighted ranker + MMR; embeddings in an on-disk cache (no new table in P2); `ml` dependency group; tune on a validation subsample, test once; availability filter off in evaluation | Accepted |
+| 0013 | RAG chunking and the review cap: chunks by kind (title, features, description, one per review) plus a fixed-size window strategy for the E3 ablation; at most 5 reviews per item, chosen by helpful votes, newer first on ties, with one low-rated (≤ 2 stars) review guaranteed when the item has one; review text only in the local DB and `data/private/` | Accepted |
+| 0014 | Retrieval stack and the E3 protocol: Postgres FTS + pgvector HNSW (partial index per chunking strategy, iterative scan) + weighted RRF + local cross-encoder (`cross-encoder/ms-marco-MiniLM-L6-v2`, Apache-2.0, pinned; MS MARCO training data is non-commercial); default for P3b = window chunks + hybrid (fts 1, dense 0.5) + rerank top 50, every retrieved chunk treated as untrusted data; E3 labels from item metadata, re-checked on FR-K5 questions in P3b | Accepted |
+| 0015 | Reproducing evaluations whose inputs contain review text (E4, E5 pilot): replay from the local LLM cache with a budget-guarded re-run, plus committed scored records (IDs and numbers only) from which a clean checkout recomputes every table; an explicit exception to Definition of Done item 4 (§1.6) | Accepted (owner decision) |
 
 ---
 
@@ -573,6 +579,7 @@ Already deferred (§3): P6 / V3, Retailrocket, E9, E2 / FR-R4, Dashboard, Milvus
 | 2026-11-25 | v0.7.3 | Review-text rule (owner request): public reports and the README cite items by ID with paraphrased summaries, never verbatim review text; files containing review text (evaluation sets, human labels) live in the git-ignored `data/private/` (§5.4, §14, data card §2) | — |
 | 2026-11-25 | v0.7.4 | P2 done: FR-R1–R3, FR-R5 ☑; E1 report in `docs/results/e1/`; ADR-0012 added (§12); §4.4 embedding model verified and pinned. No requirement changes | — |
 | 2026-11-25 | v0.7.5 | End-of-P2 LLM budget review (ADR-0006): spend to date USD 0; estimate for P3–P4 USD 81 (USD 106 with a 30% margin) at prices checked 2026-11-25; total budget raised from USD 30 to USD 110 with per-experiment caps; NFR-4 and the §12 ADR-0006 row updated | — |
+| 2026-11-27 | v0.7.6 | P3a done (no paid calls): FR-O7 ☑ (LLMClient: Claude / Ollama / Fake, timeouts, retries, breaker, cache, metering, Batch API, NFR-4 caps enforced), FR-K1–K3 ☑ (item_chunks + pgvector HNSW, chunking and review cap per ADR-0013, hybrid FTS + vector + RRF + SQL filters, local cross-encoder), FR-K5 ◐ (E3 retrieval metrics; evaluation set in P3b), NFR-4 ◐; E3 report in `docs/results/e3/`; ADR-0013, ADR-0014, ADR-0015 added; §1.6 records the owner-approved exception to Definition of Done item 4 for E4 / E5 (ADR-0015); §4.4 reranker row added | — |
 
 ---
 

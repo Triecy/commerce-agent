@@ -119,3 +119,31 @@ of the plan, not an option.
 - **Next review:** at the end of P3, against actual E4 spend (`LLMClient` meters tokens
   and cost per run).
 - The model split above is unchanged.
+
+## Implementation notes (P3a, 2026-11-26)
+
+How the decision above is realized in `src/commerce_agent/common/llm/` (FR-O7, NFR-4):
+
+- **One vendor import.** Only `claude.py` imports the `anthropic` SDK (2.x). A ruff
+  `banned-api` rule and a unit test fail the build if any other module does. The Ollama
+  backend talks to its HTTP API with `httpx`; the Fake backend has no I/O.
+- **No sampling parameters.** The 5.5 models accept only default sampling, so requests
+  carry no `temperature` / `top_p`. Reproducibility comes from the cache, not from
+  temperature 0. Depth is controlled with `output_config.effort`; structured output uses
+  `output_config.format` (JSON schema), validated again with Pydantic on our side.
+- **Timeouts and retries are ours.** SDK retries are off (`max_retries = 0`). The client
+  enforces `min(client timeout, request deadline)` with `asyncio.timeout` and passes it to
+  the SDK; transient errors (408/409/429/5xx, connection, timeout) are retried with
+  exponential backoff, full jitter and a retry budget; a circuit breaker fails fast.
+- **Cache.** SHA-256 of provider, model, system, messages, max_tokens, effort and schema;
+  accounting fields (experiment, purpose) are not in the key. Entries live in the
+  git-ignored `data/cache/llm/` because prompts contain review text.
+- **Metering and caps.** Every billable call appends one line (IDs, tokens, cost; no text)
+  to the committed `docs/results/llm-spend.jsonl`. `BudgetGuard` holds the caps of the P2
+  budget review; `preflight()` estimates a whole run (uncached requests only, output
+  counted at `max_tokens` unless an expected size is given, 3 characters per token) and
+  refuses it if it exceeds the experiment cap or the remaining total. A run also stops
+  once actual spend reaches a cap. `make llm-spend` prints spend against caps.
+- **Batch.** `run_batch()` submits uncached requests through the Message Batches API at
+  batch prices, saves the batch ID and custom-ID map to disk before polling (a crashed run
+  resumes instead of paying twice), and writes results into the same cache.

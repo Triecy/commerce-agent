@@ -10,10 +10,11 @@ It starts as a modular monolith and evolves into an event-driven backend (Postgr
 idempotent consumers). Every architectural step is meant to be checked with benchmarks,
 concurrency tests and failure injection.
 
-**Status:** Phase P2 (recommendation baselines and offline evaluation) done. `make data`
+**Status:** Phase P3a (LLMClient, RAG chunking and hybrid retrieval, retrieval ablation E3) done; P3b (grounded answers and E4, needs paid Claude calls) is next. Phase P2 (recommendation baselines and offline evaluation) done. `make data`
 loads the Video_Games dataset; `make eval-e1` reproduces experiment E1 (popularity,
 co-visitation, content embedding, hybrid RRF, explainable ranker with diversity
 re-ranking). Results and their limitations are in [docs/results/e1/](docs/results/e1/).
+E3 (retrieval ablation, labels built from item metadata, no LLM) is in [docs/results/e3/](docs/results/e3/).
 Every number this README states links to a report in `docs/results/`.
 
 E1 headline (offline, Amazon Video_Games leave-last-out split, full ranking over 25,612
@@ -45,6 +46,9 @@ make up        # Postgres 16 + pgvector and Redis 7; waits until both are health
 make data      # download (pinned, ~0.9 GB), split, simulated inventory, load; idempotent
 make test-integration  # migrations and loader against a real Postgres (testcontainers)
 make eval-e1   # E1: tune on validation, test once; needs the optional ml group (torch, ~1 GB)
+make chunks    # P3: select reviews, chunk, embed and load item_chunks (CPU, ~1-2 h once; cached)
+make eval-e3   # E3: retrieval ablation (FTS / dense / hybrid / cross-encoder); no LLM
+make llm-spend # actual LLM spend per experiment vs the ADR-0006 caps
 make down      # stop (data volumes are kept)
 ```
 

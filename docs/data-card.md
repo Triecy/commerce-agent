@@ -146,11 +146,32 @@ category path 96.6%, image URL 100%.
 - 829,104 reviews match a 5-core (user, item) pair, more than the 814,586 interactions.
   Some users reviewed the same item more than once, and the 5-core file keeps one row per
   pair.
-- **P3 will cap the number of reviews per item that get embedded.** Without a cap, a few
-  head items would dominate the index and the embedding cost (the top 1% of items have at
-  least 1,780 reviews each). The cap value and the selection rule (for example, most
-  helpful votes with a recency tie-break) are chosen and justified in P3. The selection
-  must be deterministic, and it must be recorded in this card.
+- **Review cap for RAG (P3, ADR-0013).** At most 5 reviews per item are chunked and
+  embedded. Eligible: at least 100 characters, identical texts once. Order: helpful votes
+  (desc), then newer first, then user ID. If none of the five is rated ≤ 2 stars and the
+  item has an eligible low-rated review, the best-ranked one replaces the fifth pick.
+  The selection is deterministic; it is written to the git-ignored
+  `data/private/rag/review_selection.jsonl.gz` (SHA-256 in
+  `docs/results/p3-chunk-stats.json`).
+- Result of the rule (`make chunks`, 2026-11-27):
+
+  | | Eligible reviews | Selected reviews |
+  |---|---|---|
+  | Count | 2,321,807 | 126,938 |
+  | Mean rating | 3.86 | 3.62 |
+  | Share rated ≤ 2 stars | 21.5% | 27.4% |
+  | Median year | 2017.25 | 2016.38 |
+
+  Every item that has an eligible low-rated review (22,554) has one selected. 595 items
+  have fewer than 5 eligible reviews; 12 have none. **Known bias:** the selected set is
+  deliberately more critical than the review population, and still somewhat older
+  (helpful votes accumulate over time).
+- Chunks in `item_chunks` (local database only; review chunks contain review text):
+
+  | Strategy | Chunks | Detail |
+  |---|---|---|
+  | `kind` | 196,878 | title 25,612, features 25,532, description 18,796, review 126,938; median 503 chars |
+  | `window` | 369,834 | 120-word windows, stride 90, over the same text; median 671 chars (E3 ablation only) |
 
 ## 9. Simulated inventory
 
