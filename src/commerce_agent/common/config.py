@@ -53,6 +53,15 @@ class Settings(BaseSettings):
     db_statement_timeout_s: float = Field(default=30.0, gt=0, le=600)
     db_bulk_timeout_s: float = Field(default=600.0, gt=0, le=3600)
 
+    # LLMClient (FR-O7). The key is read from the environment / .env only (never logged).
+    llm_provider: Literal["fake", "ollama", "claude"] = "fake"
+    anthropic_api_key: SecretStr = SecretStr("")
+    ollama_base_url: str = "http://localhost:11434"
+    llm_timeout_s: float = Field(default=120.0, gt=0, le=900)
+    llm_max_attempts: int = Field(default=3, ge=1, le=10)
+    llm_cache_dir: str = "data/cache/llm"
+    llm_ledger_path: str = "docs/results/llm-spend.jsonl"
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _upper_log_level(cls, value: object) -> object:

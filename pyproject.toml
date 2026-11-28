@@ -7,9 +7,12 @@ license = "MIT"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.20.1",
+    "anthropic>=2.14.0",
     "asyncpg>=0.32.0",
     "fastapi>=0.165.0",
+    "httpx>=0.28.1",
     "numpy>=2.5.5",
+    "pgvector>=0.5.1",
     "pydantic-settings>=2.16.3",
     "scipy>=1.18.1",
     "sqlalchemy[asyncio]>=2.1.9",
@@ -38,10 +41,21 @@ target-version = "py312"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S", "N"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S", "N", "TID"]
 ignore = []
 
+# FR-O7: vendor LLM SDKs only inside the Claude backend.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"anthropic".msg = "Use commerce_agent.common.llm.LLMClient (FR-O7); only common/llm/claude.py imports the SDK."
+"langchain_anthropic".msg = "Use commerce_agent.common.llm.LLMClient (FR-O7)."
+"openai".msg = "Use commerce_agent.common.llm.LLMClient (FR-O7)."
+
 [tool.ruff.lint.per-file-ignores]
+"src/commerce_agent/common/llm/claude.py" = ["TID251"]
+"tests/unit/test_llm_claude_backend.py" = ["S101", "N802", "TID251"]
+# S608: these build SQL from validated literals (ChunkFilter) and $n placeholders only.
+"src/commerce_agent/rag/index.py" = ["S608"]
+"src/commerce_agent/rag/store.py" = ["S608"]
 # N802: test names carry requirement IDs, e.g. test_FR_I2_no_oversell (CLAUDE.md §1).
 # S311: seeded pseudo-random fixtures are fine in tests.
 "tests/**" = ["S101", "N802", "S311"]
@@ -77,7 +91,6 @@ markers = [
 [dependency-groups]
 dev = [
     "asyncpg-stubs>=0.32.0",
-    "httpx>=0.28.1",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
