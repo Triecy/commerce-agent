@@ -4,7 +4,7 @@ Read this file at the start of every session. It summarizes the project context 
 
 ## 1. Source of truth
 
-- `SPEC.md` (repo root) is the single source of truth. Current version: v0.7.6 (baseline, approved by the owner; scope refocused on depth by ADR-0011; written in English).
+- `SPEC.md` (repo root) is the single source of truth. Current version: v0.7.7 (baseline, approved by the owner; scope refocused on depth by ADR-0011; written in English).
 - Work **strictly in the phase order of SPEC §11** (P0 → P9). Do not jump ahead. Each phase has exit criteria; a phase is done only when they are met.
 - Every requirement has an ID (`FR-*`, `NFR-*`). Reference IDs in commit messages, PR descriptions and test names (e.g. `test_FR_I2_no_oversell`). Update the status column (☐ / ◐ / ☑) in SPEC when you finish a requirement.
 - If the spec turns out to be wrong or infeasible: **stop, propose a spec change, and get the owner's approval.** Change `SPEC.md` in the same PR and add a row to its changelog (§15). Never silently deviate.
@@ -39,7 +39,7 @@ Commerce Agent is a portfolio-grade, **single-developer** e-commerce system buil
 | 0011 | **Depth over breadth.** Five deep items (SPEC §1.6) carry the project; a Definition of Done gates every phase. Backend/distributed patterns are the flagship; RAG is also deep (FR-K6–K8 added, FR-K3 cross-encoder restored as an E3 arm). Deferred: P6/V3, Retailrocket, E2/FR-R4, E9/FR-X5, FR-B4. Reduced: E5 to a pilot, E6 to V1 vs V2. Confirmed by the owner. |
 | 0012 | Recommendation baselines + E1 protocol (popularity / co-visitation / content embedding without reviews / RRF; explainable ranker + MMR; tune on validation, test once). |
 | 0013 | RAG chunks by kind + a window strategy for E3; **max 5 reviews per item**: helpful votes, newer first on ties, one ≤ 2-star review guaranteed when available. Review text only in the local DB and `data/private/`. |
-| 0014 | Retrieval: Postgres FTS + pgvector HNSW + weighted RRF + local cross-encoder (`ms-marco-MiniLM-L6-v2`, pinned; MS MARCO terms are non-commercial). P3b default (**provisional** until the FR-K5 re-run): window chunks + hybrid (fts 1, dense 0.5) + rerank top 50; BM25 + rerank scored higher in E3 but is not on the serving path; every retrieved chunk is untrusted data. |
+| 0014 | Retrieval: **in-process BM25** lexical route tied to a chunk-set checksum (stale index detected and rebuilt), **Postgres FTS as its degraded fallback** (`lexical_fts_fallback`, SPEC §7.2 Flow Q), pgvector HNSW, weighted RRF, local cross-encoder (`ms-marco-MiniLM-L6-v2`, pinned; MS MARCO terms are non-commercial). P3b default (**provisional**): window chunks + BM25 + rerank top 20; contender BM25 + dense + rerank top 20, decided on the human-checked FR-K5 questions with paired CIs. Retrieval budget stays 500 ms. Every retrieved chunk is untrusted data. |
 | 0015 | E4 / E5 reproducibility exception (owner-approved): replay from the local LLM cache + committed scored records (IDs and numbers only); `make eval-e4-report` recomputes all tables from a clean checkout. |
 
 ## 5. Scope tiers (SPEC §3, ADR-0011)
