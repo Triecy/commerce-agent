@@ -29,13 +29,15 @@ without paid calls, which means labels built from item metadata, with known bias
      `BM25Lexical.refresh` compares it with the database and rebuilds when it differs; a stale
      snapshot is dropped before the rebuild, so it never serves chunk IDs that may be gone.
      The check runs at startup and on refresh (P4 wires it to a timer and to `make chunks`),
-     not per request; its cost is reported by E3.
+     not per request. E3 (`02e08ec68b0e`) measured 3.1 s for the check, because it hashes every
+     chunk; P4 keeps it off the request path and may replace it with a cheaper version marker.
    - **Fallback:** Postgres FTS (`to_tsquery` over OR-ed `[a-z0-9]+` tokens, `ts_rank` with
      length normalization). Used when the BM25 snapshot is missing, stale or raises; the result
      carries `degraded: ["lexical_fts_fallback"]` (SPEC §7.2, Flow Q level Q1). A failure of
      FTS itself is not swallowed.
-   - Cost: about 370 MB per process for the window index and about 10 s to build at startup
-     (E3 records the build time); each process holds its own copy.
+   - Cost: about 370 MB per process for the window index (scratch measurement) and 24.5 s to
+     load 369,834 windows from Postgres and build at startup (E3); each process holds its own
+     copy.
 2. **Reranker.** `cross-encoder/ms-marco-MiniLM-L6-v2`, revision
    `233902d25c440f23af6f7d6e94d2946bac0bee0a`, license Apache-2.0 (verified via the Hugging Face
    API on 2026-11-26), CPU, `max_length` 512. It was trained on MS MARCO, whose terms allow
@@ -55,7 +57,14 @@ without paid calls, which means labels built from item metadata, with known bias
      lexical + cross-encoder on these labels.
    - Nothing on the Postgres FTS path fits 500 ms (FTS alone is about 0.6 s p50). The owner
      chose option A: BM25 in process (3 ms) as the lexical route, FTS as the fallback, rerank
-     top 20 (BM25 + top-20 rerank measured 0.21 s p50 / 0.26 s p95 end to end).
+     top 20.
+   - Measured on committed code (E3 `02e08ec68b0e`, owner condition 4): the default takes 0.20 s
+     p50 / 0.26 s p95 end to end; the contender (RRF weights BM25 1, dense 0.5, tuned on dev)
+     0.22 s / 0.28 s. The contender **ties** the default: nDCG@10 -0.004 [-0.011, +0.000]
+     (metadata) and +0.003 [-0.004, +0.011] (heldout), paired. Against the P3a default the new
+     default gains +0.007 [-0.004, +0.022] (metadata) and +0.018 [+0.005, +0.031] (heldout) at
+     about one sixth of the latency. Without the cross-encoder, fusing dense into BM25 lowers
+     metadata nDCG@10 from 0.933 to 0.757.
    - Dense stays as the contender because both label sets favor lexical matching (verbatim
      catalog sentences) and dense is the only route that can match a paraphrased question.
    - The bge query instruction does not help the full pipeline; not adopted.
@@ -72,8 +81,8 @@ without paid calls, which means labels built from item metadata, with known bias
 
 ## Consequences
 
-- The P3a default took 1.16 s p50 / 1.80 s p95 end to end on the owner's CPU (FTS 0.62 s,
-  rerank 0.50 s), over the 500 ms Flow Q retrieval budget of SPEC §7.3. The option-A default
+- The P3a default took 1.22 s p50 / 1.86 s p95 end to end on the owner's CPU (FTS 0.68 s,
+  rerank 0.51 s; E3 `02e08ec68b0e`), over the 500 ms Flow Q retrieval budget of SPEC §7.3. The option-A default
   fits it; the degraded FTS fallback does not, so a Q1 response will usually also skip the
   rerank (Q2, deadline-driven, built in P4).
 - The lexical route now lives in the application process: memory and startup time grow with
@@ -89,6 +98,10 @@ without paid calls, which means labels built from item metadata, with known bias
 - The default rests on metadata-derived labels with two stated biases (verbatim text; one target
   per query). P3b re-runs the same retrieval metrics on the human-checked FR-K5 questions at no
   LLM cost; if the ranking of arms changes, this ADR is revised.
+- E3 is deterministic except for filtered HNSW search with iterative scan (the oracle-category
+  ablation): 6-17 of 982 queries change rank between runs (nDCG@10 0.784-0.785). Every other arm,
+  including the default and the contender, reproduced its per-query ranks exactly across the
+  last four runs; latency varies by a few percent.
 - First E3 run: the cross-encoder returned NaN for most chunks (misaligned memory-mapped weights
   + Accelerate float32 GEMM on macOS 13 / torch 2.11) and NaN sort keys silently kept the fused
   order. The run was discarded and repeated after the fix; details in

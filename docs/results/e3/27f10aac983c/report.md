@@ -5,11 +5,11 @@ Commit `27f10aac983c`, generated 2026-11-29T03:19:02Z on Apple M2, 8 cores, 16 G
 ## Findings
 
 - **Default: windows + hybrid RRF + cross-encoder on the top 50** (provisional, ADR-0014). nDCG@10
-  0.949 [0.930, 0.968] on the metadata set and 0.074 [0.050, 0.100] on the heldout set; 1.16 s p50
-  / 1.80 s p95 end to end on this laptop CPU (FTS 0.62 s, rerank 0.50 s).
+  0.949 [0.930, 0.968] on the metadata set and 0.074 [0.050, 0.100] on the heldout set; 1.20 s p50
+  / 1.95 s p95 end to end on this laptop CPU (FTS 0.66 s, rerank 0.51 s).
 - **Reranking 20 instead of 50 windows is a measurable loss**, so the default stays at 50:
   -0.006 [-0.014, -0.001] nDCG@10 (metadata) and -0.012 [-0.023, -0.003] (heldout), paired. It is
-  about 340 ms faster (rerank 0.20 s vs 0.50 s p50). The P3a statement "20 and 50 are equal"
+  about 370 ms faster (rerank 0.19 s vs 0.51 s p50). The P3a statement "20 and 50 are equal"
   holds for `kind` chunks only; windows need more candidates because one item's text is split
   over several windows. Reranking 100 adds +0.008 [+0.000, +0.019] (metadata) and +0.004
   [-0.003, +0.012] (heldout) for twice the rerank time.
@@ -53,8 +53,8 @@ Commit `27f10aac983c`, generated 2026-11-29T03:19:02Z on Apple M2, 8 cores, 16 G
 - **The heldout task is very hard** for every arm (best Recall@10 0.154, BM25 + cross-encoder):
   absolute heldout numbers say little; the ordering of arms is what is informative.
 - **Latency is dominated by Postgres FTS and the cross-encoder.** Measured in this run (p50 / p95):
-  default 1.16 / 1.80 s; hybrid + cross-encoder top 20 on windows 0.83 / 1.43 s; BM25 in process
-  + cross-encoder top 20 on windows 0.21 / 0.26 s and top 50 0.57 / 0.81 s (BM25 search 3-4 ms;
+  default 1.20 / 1.95 s; hybrid + cross-encoder top 20 on windows 0.83 / 1.42 s; BM25 in process
+  + cross-encoder top 20 on windows 0.27 / 0.35 s and top 50 0.61 / 0.79 s (BM25 search 3-4 ms;
   the rest is fetching texts and cross-encoding). Only the BM25 + top-20 pipeline fits the 500 ms
   Flow Q retrieval budget of SPEC §7.3.
 
