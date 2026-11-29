@@ -93,6 +93,7 @@ dev = [
     "asyncpg-stubs>=0.32.0",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
     "scipy-stubs>=1.18.1.1",
     "testcontainers>=4.15.0",

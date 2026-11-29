@@ -38,6 +38,7 @@ truth. Decisions are recorded in [docs/adr/](docs/adr/).
 ```bash
 make install   # create .venv from uv.lock
 make test      # unit tests; offline, no API keys needed
+make coverage  # unit-test coverage of core modules (NFR-6: at least 80%)
 make lint      # ruff
 make typecheck # mypy
 make audit     # pip-audit on uv.lock (known CVEs)

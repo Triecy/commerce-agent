@@ -5,7 +5,7 @@ SHELL := /bin/bash
 UV      ?= uv
 COMPOSE := docker compose -f deploy/compose.yml --env-file .env --profile core
 
-.PHONY: help install up down ps logs stack-check test lint typecheck fmt audit profile-categories test-integration migrate data data-reset chunks eval-e1 eval-e3 llm-spend check require-docker
+.PHONY: help install up down ps logs stack-check test lint typecheck fmt audit profile-categories test-integration coverage migrate data data-reset chunks eval-e1 eval-e3 llm-spend check require-docker
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n", $$1, $$2}'
@@ -38,6 +38,11 @@ stack-check: require-docker .env ## Verify pgvector is installed and Redis answe
 
 test: ## Run unit tests (offline, no API keys)
 	$(UV) run pytest tests/unit
+
+COVERAGE_MODULES := commerce_agent.common.resilience commerce_agent.common.llm
+coverage: ## Unit-test line coverage of core modules (NFR-6: at least 80%)
+	$(UV) run pytest tests/unit -q $(addprefix --cov=,$(COVERAGE_MODULES)) \
+		--cov-report=term-missing --cov-fail-under=80
 
 # testcontainers needs the Docker socket of the active context (Colima on the owner's Mac).
 DOCKER_HOST ?= $(shell docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)
