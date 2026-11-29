@@ -5,7 +5,7 @@ SHELL := /bin/bash
 UV      ?= uv
 COMPOSE := docker compose -f deploy/compose.yml --env-file .env --profile core
 
-.PHONY: help install up down ps logs stack-check test lint typecheck fmt audit profile-categories test-integration coverage migrate data data-reset chunks eval-e1 eval-e3 llm-spend check require-docker
+.PHONY: help install up down ps logs stack-check test lint typecheck fmt audit profile-categories test-integration coverage migrate data data-reset chunks eval-e1 eval-e3 fr-k5-estimate fr-k5-draft fr-k5-validate-check eval-k5-retrieval llm-spend check require-docker
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n", $$1, $$2}'
@@ -83,6 +83,18 @@ eval-e1: ## P2/E1: tune on validation, test once, write docs/results/e1/<commit>
 eval-e3: ## P3/E3: retrieval ablation (FTS / dense / hybrid / +cross-encoder, chunking, top-k); no LLM
 	@test -f docs/results/p3-chunk-stats.json || { echo "No chunks; run 'make chunks' first."; exit 1; }
 	$(UV) run --locked --group ml python -m commerce_agent.rag.eval.e3
+
+fr-k5-estimate: ## P3b/FR-K5: budget-guard estimate for drafting the evaluation questions (no API call)
+	LLM_PROVIDER=claude $(UV) run python -m commerce_agent.rag.eval.questions estimate
+
+fr-k5-draft: ## P3b/FR-K5: draft questions with Claude (Batch API, paid, budget-guarded) and write the human-check file
+	LLM_PROVIDER=claude $(UV) run python -m commerce_agent.rag.eval.questions draft
+
+fr-k5-validate-check: ## P3b/FR-K5: validate the owner's human-check CSV (no retrieval, no LLM)
+	$(UV) run python -m commerce_agent.rag.eval.k5_retrieval --validate-only
+
+eval-k5-retrieval: ## P3b/FR-K5: BM25 + CE@20 vs BM25 + dense + CE@20 on the human-checked questions (no LLM)
+	$(UV) run --locked --group ml python -m commerce_agent.rag.eval.k5_retrieval
 
 llm-spend: ## Actual LLM spend per experiment vs the ADR-0006 caps (reads docs/results/llm-spend.jsonl)
 	$(UV) run python -m commerce_agent.common.llm.spend

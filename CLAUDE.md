@@ -90,7 +90,7 @@ No real payments/orders/accounts, no polished frontend and no dashboard app (Gra
 
 Layout: see SPEC §4.6 (`src/commerce_agent/...`, `tests/`, `bench/`, `deploy/`, `docs/`). Repo name `commerce-agent`, Python package `commerce_agent`, license MIT.
 
-Commands (created in P0; keep this list current): `make install`, `make up`, `make down`, `make test`, `make coverage`, `make lint`, `make typecheck`, `make fmt`, `make audit`, `make test-integration`, `make migrate`, `make data`, `make data-reset`, `make profile-categories`, `make eval-e1`, `make chunks`, `make eval-e3`, `make llm-spend`, `make eval-e4` / `make eval-e4-report` (P3b) … `make bench-e6` (later phases).
+Commands (created in P0; keep this list current): `make install`, `make up`, `make down`, `make test`, `make coverage`, `make lint`, `make typecheck`, `make fmt`, `make audit`, `make test-integration`, `make migrate`, `make data`, `make data-reset`, `make profile-categories`, `make eval-e1`, `make chunks`, `make eval-e3`, `make llm-spend`, `make fr-k5-estimate`, `make fr-k5-draft`, `make fr-k5-validate-check`, `make eval-k5-retrieval`, `make eval-e4` / `make eval-e4-report` (P3b) … `make bench-e6` (later phases).
 
 ## 11. Working agreement
 
