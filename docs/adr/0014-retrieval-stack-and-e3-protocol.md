@@ -1,7 +1,8 @@
 # ADR-0014: Retrieval stack, reranker and the E3 protocol
 
-- Status: Accepted (default to be re-checked on the human-checked FR-K5 questions in P3b)
-- Date: 2026-11-27
+- Status: Accepted for the stack and the E3 protocol; **the retrieval default (decision 3) is
+  provisional** until P3b re-runs the retrieval metrics on the human-checked FR-K5 questions
+- Date: 2026-11-27 (revised 2026-11-28 after the owner's P3a review)
 - Spec reference: SPEC.md §6.3 (FR-K1–FR-K3, FR-K5), §8.1 (E3), ADR-0003, ADR-0013
 
 ## Context
@@ -24,9 +25,19 @@ without paid calls, which means labels built from item metadata, with known bias
    non-commercial research use only; this project is non-commercial (ADR-0002), so it is
    acceptable here and must be revisited before any commercial use. (`BAAI/bge-reranker-base`,
    MIT, about 12 times larger, was the alternative; not needed given the measured gain.)
-3. **Default for P3b answer generation:** `window` chunks + hybrid RRF (fts 1, dense 0.5, tuned
-   on dev) + cross-encoder on the top 50. Measured result (`docs/results/e3/`): best arm on both
-   label sets, with significant paired gains over the same pipeline on `kind` chunks.
+3. **Default for P3b answer generation (provisional):** `window` chunks + hybrid RRF (fts 1,
+   dense 0.5, tuned on dev) + cross-encoder on the top 50. Revised after the owner's P3a review,
+   which added lexical + cross-encoder arms (`docs/results/e3/`):
+   - Reranking 20 instead of 50 windows is a significant loss on both label sets, so 50 stays.
+   - FTS + cross-encoder ties the default, and **in-memory BM25 + cross-encoder beats it**
+     significantly on both sets. Hybrid + cross-encoder is therefore *not* shown to be better
+     than lexical + cross-encoder. Hybrid stays the default for now because BM25 is not on the
+     serving path, both label sets favor lexical matching (verbatim catalog sentences), and the
+     dense route is the only one that can match a paraphrased question, at about 25 ms.
+   - The bge query instruction does not help the full pipeline; not adopted.
+   - P3b decides between hybrid and lexical-only on the human-checked FR-K5 questions. A BM25
+     serving route (replacing `ts_rank`) is proposed to the owner together with the Flow Q
+     retrieval budget (SPEC §7.3); not built until approved.
 4. **All retrieved text is untrusted data.** Windows mix seller text and review text, so FR-K8
    delimits and labels **every** retrieved chunk as data, not only review chunks. Citations point
    to chunk IDs (120-word windows are specific enough to verify, FR-K6).
@@ -40,11 +51,13 @@ without paid calls, which means labels built from item metadata, with known bias
 
 ## Consequences
 
-- The default takes 1.11 s p50 / 1.70 s p95 end to end on the owner's CPU (FTS 0.58 s, rerank
-  0.50 s; the same pipeline on `kind` chunks takes 1.77 s, because long fields make the
-  cross-encoder slower). That is fine for E4 (offline) but tight for an interactive Flow Q budget; P4 must either rerank fewer candidates (20 was statistically
-  indistinguishable from 50 here), cap rerank time with a deadline and degrade to fused order
-  (SPEC §7.2), or both.
+- The default takes 1.16 s p50 / 1.80 s p95 end to end on the owner's CPU (FTS 0.62 s, rerank
+  0.50 s; the same pipeline on `kind` chunks takes 1.69 s, because long fields make the
+  cross-encoder slower). That is fine for E4 (offline) but over the 500 ms Flow Q retrieval
+  budget of SPEC §7.3. Reranking 20 windows saves about 340 ms but loses quality; the measured
+  way to fit the budget is in-process BM25 (3 ms) + cross-encoder on the top 20 (0.21 s p50 /
+  0.26 s p95), which is also at least as accurate as the default. Whatever is chosen, rerank
+  time is capped by the request deadline and degrades to fused order (SPEC §7.2).
 - Windows lose per-review metadata (rating, helpful votes) that `kind` chunks keep, and need 1.9
   times the storage and FTS work. `kind` chunks stay in the table for E4 analysis and for a
   possible "windows inside field boundaries" variant (split long fields only), which would keep

@@ -39,7 +39,7 @@ Commerce Agent is a portfolio-grade, **single-developer** e-commerce system buil
 | 0011 | **Depth over breadth.** Five deep items (SPEC §1.6) carry the project; a Definition of Done gates every phase. Backend/distributed patterns are the flagship; RAG is also deep (FR-K6–K8 added, FR-K3 cross-encoder restored as an E3 arm). Deferred: P6/V3, Retailrocket, E2/FR-R4, E9/FR-X5, FR-B4. Reduced: E5 to a pilot, E6 to V1 vs V2. Confirmed by the owner. |
 | 0012 | Recommendation baselines + E1 protocol (popularity / co-visitation / content embedding without reviews / RRF; explainable ranker + MMR; tune on validation, test once). |
 | 0013 | RAG chunks by kind + a window strategy for E3; **max 5 reviews per item**: helpful votes, newer first on ties, one ≤ 2-star review guaranteed when available. Review text only in the local DB and `data/private/`. |
-| 0014 | Retrieval: Postgres FTS + pgvector HNSW + weighted RRF + local cross-encoder (`ms-marco-MiniLM-L6-v2`, pinned; MS MARCO terms are non-commercial). P3b default: window chunks + hybrid (fts 1, dense 0.5) + rerank top 50; every retrieved chunk is untrusted data. |
+| 0014 | Retrieval: Postgres FTS + pgvector HNSW + weighted RRF + local cross-encoder (`ms-marco-MiniLM-L6-v2`, pinned; MS MARCO terms are non-commercial). P3b default (**provisional** until the FR-K5 re-run): window chunks + hybrid (fts 1, dense 0.5) + rerank top 50; BM25 + rerank scored higher in E3 but is not on the serving path; every retrieved chunk is untrusted data. |
 | 0015 | E4 / E5 reproducibility exception (owner-approved): replay from the local LLM cache + committed scored records (IDs and numbers only); `make eval-e4-report` recomputes all tables from a clean checkout. |
 
 ## 5. Scope tiers (SPEC §3, ADR-0011)
@@ -90,7 +90,7 @@ No real payments/orders/accounts, no polished frontend and no dashboard app (Gra
 
 Layout: see SPEC §4.6 (`src/commerce_agent/...`, `tests/`, `bench/`, `deploy/`, `docs/`). Repo name `commerce-agent`, Python package `commerce_agent`, license MIT.
 
-Commands (created in P0; keep this list current): `make install`, `make up`, `make down`, `make test`, `make lint`, `make typecheck`, `make fmt`, `make audit`, `make test-integration`, `make migrate`, `make data`, `make data-reset`, `make profile-categories`, `make eval-e1`, `make chunks`, `make eval-e3`, `make llm-spend`, `make eval-e4` / `make eval-e4-report` (P3b) … `make bench-e6` (later phases).
+Commands (created in P0; keep this list current): `make install`, `make up`, `make down`, `make test`, `make coverage`, `make lint`, `make typecheck`, `make fmt`, `make audit`, `make test-integration`, `make migrate`, `make data`, `make data-reset`, `make profile-categories`, `make eval-e1`, `make chunks`, `make eval-e3`, `make llm-spend`, `make eval-e4` / `make eval-e4-report` (P3b) … `make bench-e6` (later phases).
 
 ## 11. Working agreement
 
