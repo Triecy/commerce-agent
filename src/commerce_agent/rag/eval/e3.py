@@ -51,12 +51,19 @@ from commerce_agent.common.embedding import (
 from commerce_agent.common.logging import configure_logging
 from commerce_agent.experiments import runinfo
 from commerce_agent.rag import store
+from commerce_agent.rag.bm25 import BM25Index, BM25Lexical
 from commerce_agent.rag.chunking import Strategy
-from commerce_agent.rag.eval.bm25 import BM25Index
 from commerce_agent.rag.eval.labels import LabeledQuery, build_labels, group_members
 from commerce_agent.rag.index import ChunkFilter, Hit, InMemoryVectorIndex, PgVectorIndex
 from commerce_agent.rag.rerank import CrossEncoderReranker, Reranker
-from commerce_agent.rag.retrieval import Mode, RetrievalConfig, Retrieved, Retriever, rrf
+from commerce_agent.rag.retrieval import (
+    LexicalBackend,
+    Mode,
+    RetrievalConfig,
+    Retrieved,
+    Retriever,
+    rrf,
+)
 from commerce_agent.rec.eval.bootstrap import bootstrap_mean, paired_difference
 
 logger = logging.getLogger(__name__)
@@ -66,11 +73,14 @@ DEPTH = 100
 RRF_K = 60.0
 CE_DEPTHS = (20, 50, 100)
 LEXICAL_CE_DEPTHS = (20, 50)
-# Owner review of P3a: rerank 20 unless the paired CI shows a loss against 50. On windows
-# it does (E3 report), so the default stays at 50; 20 is reported as an arm.
-MAIN_CE = 50
+# Owner decision 2026-11-28 (ADR-0014, option A): the lexical route is in-process BM25 and
+# the cross-encoder reranks the top 20, to fit the 500 ms Flow Q retrieval budget. BM25 +
+# CE vs BM25 + dense + CE is decided in P3b on the human-checked FR-K5 questions.
+MAIN_CE = 20
 PREFIX_CE = 20  # the bge-instruction arm is reranked at 20 and compared with hybrid+ce@20
-DEFAULT_ARM = f"hybrid+ce@{MAIN_CE}:window"
+DEFAULT_ARM = f"bm25+ce@{MAIN_CE}:window"
+CONTENDER_ARM = f"bm25+dense+ce@{MAIN_CE}:window"
+PREVIOUS_DEFAULT_ARM = "hybrid+ce@50:window"  # P3a default (Postgres FTS + dense + CE@50)
 ANN_EFS = (40, 100, 200, 400)
 ANN_K = 10
 WEIGHT_GRID: tuple[tuple[float, float], ...] = ((1, 1), (1, 0.5), (0.5, 1), (1, 2), (2, 1))
@@ -191,12 +201,18 @@ async def compute_routes(
     return r
 
 
-def score_ce(ctx: E3Context, q: LabeledQuery, r: Routes, weights: tuple[float, float]) -> None:
+def score_ce(
+    ctx: E3Context,
+    q: LabeledQuery,
+    r: Routes,
+    weights: tuple[float, float],
+    weights_bm25: tuple[float, float],
+) -> None:
     """Cross-encoder scores for every chunk a reranked arm can see.
 
     Both strategies: the top 100 of hybrid RRF. Windows also: the top 50 of FTS and of
-    BM25 (lexical + CE arms) and the top ``PREFIX_CE`` of hybrid with the bge query
-    instruction.
+    BM25 (lexical + CE arms), the top 50 of BM25 + dense RRF, and the top ``PREFIX_CE`` of
+    hybrid with the bge query instruction.
     """
     for s in STRATEGIES:
         pools: list[Sequence[Hit]] = [hybrid_hits(r.fts[s], r.dense[s], weights)[: max(CE_DEPTHS)]]
@@ -204,6 +220,7 @@ def score_ce(ctx: E3Context, q: LabeledQuery, r: Routes, weights: tuple[float, f
             pools += [
                 r.fts[s][: max(LEXICAL_CE_DEPTHS)],
                 r.bm25[s][: max(LEXICAL_CE_DEPTHS)],
+                hybrid_hits(r.bm25[s], r.dense[s], weights_bm25)[: max(LEXICAL_CE_DEPTHS)],
                 hybrid_hits(r.fts[s], r.dense_prefix[s], weights)[:PREFIX_CE],
             ]
         seen = (h.chunk_id for pool in pools for h in pool)
@@ -212,7 +229,9 @@ def score_ce(ctx: E3Context, q: LabeledQuery, r: Routes, weights: tuple[float, f
         r.ce.update(zip(todo, scores, strict=True))
 
 
-def arms_for(r: Routes, w: tuple[float, float]) -> dict[str, list[Hit]]:
+def arms_for(
+    r: Routes, w: tuple[float, float], w_bm25: tuple[float, float]
+) -> dict[str, list[Hit]]:
     out: dict[str, list[Hit]] = {}
     for s in STRATEGIES:
         sfx = "" if s == "kind" else ":window"
@@ -227,6 +246,10 @@ def arms_for(r: Routes, w: tuple[float, float]) -> dict[str, list[Hit]]:
     for d in LEXICAL_CE_DEPTHS:
         out[f"fts+ce@{d}:window"] = reranked(r.fts["window"], r.ce, d)
         out[f"bm25+ce@{d}:window"] = reranked(r.bm25["window"], r.ce, d)
+    bm25_dense = hybrid_hits(r.bm25["window"], r.dense["window"], w_bm25)
+    out["hybrid_bm25_dense:window"] = bm25_dense
+    for d in LEXICAL_CE_DEPTHS:
+        out[f"bm25+dense+ce@{d}:window"] = reranked(bm25_dense, r.ce, d)
     hyb_prefix = hybrid_hits(r.fts["window"], r.dense_prefix["window"], w)
     out["hybrid:prefix:window"] = hyb_prefix
     out[f"hybrid+ce@{PREFIX_CE}:prefix:window"] = reranked(hyb_prefix, r.ce, PREFIX_CE)
@@ -283,33 +306,45 @@ def percentile(values: Sequence[float], p: float) -> float:
 
 
 async def measure_latency(
-    ctx: E3Context, queries: Sequence[LabeledQuery], weights: tuple[float, float]
+    ctx: E3Context,
+    queries: Sequence[LabeledQuery],
+    weights: tuple[float, float],
+    weights_bm25: tuple[float, float],
+    bm25: BM25Lexical,
 ) -> dict[str, Any]:
+    """Per-stage latency on the serving path (:class:`Retriever`), BM25 route included."""
     retr = Retriever.for_postgres(
-        ctx.conn, PgVectorIndex(ctx.conn, ef_search=ctx.params.ef_search), ctx.encoder, ctx.reranker
+        ctx.conn,
+        PgVectorIndex(ctx.conn, ef_search=ctx.params.ef_search),
+        ctx.encoder,
+        ctx.reranker,
+        bm25=bm25,
     )
-    w = {"fts": weights[0], "dense": weights[1]}
 
-    def make_cfg(mode: Mode, rerank: int = 0) -> RetrievalConfig:
+    def make_cfg(mode: Mode, rerank: int = 0, lexical: LexicalBackend = "bm25") -> RetrievalConfig:
+        w = weights_bm25 if lexical == "bm25" else weights
         return RetrievalConfig(
             mode=mode,
+            lexical=lexical,
             depth=DEPTH,
             top_k=DEPTH,
-            weights=w,
+            weights={"lexical": w[0], "dense": w[1]},
             rerank=rerank > 0,
             rerank_candidates=rerank or MAIN_CE,
         )
 
     configs: dict[str, tuple[RetrievalConfig, Strategy]] = {
-        "fts": (make_cfg("fts"), "kind"),
         "dense": (make_cfg("dense"), "kind"),
-        "hybrid": (make_cfg("hybrid"), "kind"),
-        "hybrid+ce@50": (make_cfg("hybrid", 50), "kind"),
-        "fts:window": (make_cfg("fts"), "window"),
-        "hybrid:window": (make_cfg("hybrid"), "window"),
-        "fts+ce@20:window": (make_cfg("fts", 20), "window"),
-        "hybrid+ce@20:window": (make_cfg("hybrid", 20), "window"),
-        "hybrid+ce@50:window": (make_cfg("hybrid", 50), "window"),
+        "fts": (make_cfg("lexical", lexical="fts"), "kind"),
+        "hybrid+ce@50": (make_cfg("hybrid", 50, "fts"), "kind"),
+        "fts:window": (make_cfg("lexical", lexical="fts"), "window"),
+        "fts+ce@20:window": (make_cfg("lexical", 20, "fts"), "window"),
+        "hybrid+ce@50:window": (make_cfg("hybrid", 50, "fts"), "window"),
+        "bm25:window": (make_cfg("lexical"), "window"),
+        "bm25+ce@20:window": (make_cfg("lexical", 20), "window"),
+        "bm25+ce@50:window": (make_cfg("lexical", 50), "window"),
+        "bm25+dense+ce@20:window": (make_cfg("hybrid", 20), "window"),
+        "bm25+dense+ce@50:window": (make_cfg("hybrid", 50), "window"),
     }
     out: dict[str, Any] = {}
     for name, (cfg, strategy) in configs.items():
@@ -318,6 +353,8 @@ async def measure_latency(
         stages: dict[str, list[float]] = defaultdict(list)
         for q in queries:
             res = await retr.retrieve(q.query, cfg, ChunkFilter(strategy))
+            if res.degraded:
+                raise RuntimeError(f"{name}: degraded during the latency pass: {res.degraded}")
             for stage, ms in res.timings_ms.items():
                 stages[stage].append(ms)
         out[name] = {
@@ -329,49 +366,27 @@ async def measure_latency(
             for stage, v in stages.items()
         }
         out[name]["n"] = len(queries)
-    if "window" in ctx.bm25:
-        out |= await measure_bm25_latency(ctx, queries)
     return out
 
 
-async def measure_bm25_latency(ctx: E3Context, queries: Sequence[LabeledQuery]) -> dict[str, Any]:
-    """Candidate replacement for the Postgres FTS route: in-process BM25 over windows.
-
-    Not on the :class:`Retriever` path yet; timed the same way (BM25 search, then fetch
-    texts from Postgres and cross-encode the top N), to support the latency proposal.
-    """
-    index = ctx.bm25["window"]
-    allowed = np.ones(len(index.meta), dtype=bool)
-    out: dict[str, Any] = {}
-    for depth in (0, *LEXICAL_CE_DEPTHS):
-        name = "bm25:window (in-process)" if depth == 0 else f"bm25+ce@{depth}:window (in-process)"
-        stages: dict[str, list[float]] = defaultdict(list)
-        for i, q in enumerate([*queries[:10], *queries]):
-            t0 = time.perf_counter()
-            hits = index.search(q.query, DEPTH, allowed)
-            t1 = time.perf_counter()
-            timing = {"bm25": (t1 - t0) * 1000}
-            if depth:
-                head = [h.chunk_id for h in hits[:depth]]
-                rows = await store.fetch_chunks(ctx.conn, head)
-                await asyncio.to_thread(
-                    ctx.reranker.score, q.query, [str(rows[c]["text"]) for c in head if c in rows]
-                )
-                timing["rerank"] = (time.perf_counter() - t1) * 1000
-            timing["total"] = sum(timing.values())
-            if i >= 10:  # the first 10 are warm-up
-                for stage, ms in timing.items():
-                    stages[stage].append(ms)
-        out[name] = {
-            stage: {
-                "p50_ms": round(percentile(v, 0.5), 2),
-                "p95_ms": round(percentile(v, 0.95), 2),
-                "mean_ms": round(statistics.fmean(v), 2),
-            }
-            for stage, v in stages.items()
-        }
-        out[name]["n"] = len(queries)
-    return out
+async def bm25_snapshot(conn: Any) -> tuple[BM25Lexical, dict[str, Any]]:
+    """Build the window BM25 snapshot exactly as serving does, and time the freshness check."""
+    lex = BM25Lexical()
+    await lex.refresh(conn, "window")
+    snap = lex.snapshot("window")
+    if snap is None:
+        raise RuntimeError("BM25 snapshot was not built")
+    t0 = time.perf_counter()
+    fresh = await lex.is_fresh(conn, "window")
+    check_ms = (time.perf_counter() - t0) * 1000
+    return lex, {
+        "identity": snap.index.identity,
+        "chunks": len(snap.index.meta),
+        "chunk_set_checksum": snap.checksum,
+        "build_s": round(snap.build_s, 1),
+        "freshness_check_ms": round(check_ms, 1),
+        "fresh_after_build": fresh,
+    }
 
 
 async def latency_only(
@@ -390,13 +405,19 @@ async def latency_only(
     ]
     chosen = stored["tuning"]["chosen"]
     weights = (float(chosen["fts"]), float(chosen["dense"]))
+    chosen_bm25 = stored["tuning_bm25_dense"]["chosen"]
+    weights_bm25 = (float(chosen_bm25["bm25"]), float(chosen_bm25["dense"]))
     conn = await store.connect(dsn, connect_timeout_s=timeouts[0], command_timeout_s=timeouts[1])
     try:
         ctx = E3Context(
             conn, SentenceTransformerEncoder(), CrossEncoderReranker(), {}, {}, {}, params
         )
         test = [q for q in queries if q.split == "test"][: params.latency_queries]
-        return await measure_latency(ctx, test, weights)
+        lex, info = await bm25_snapshot(conn)
+        return {
+            "latency": await measure_latency(ctx, test, weights, weights_bm25, lex),
+            "bm25_index": info,
+        }
     finally:
         await conn.close()
 
@@ -472,8 +493,18 @@ async def run_e3(
                 vals.append(1.0 / np.log2(rank + 1) if 0 < rank <= 10 else 0.0)
             tuning[f"{w[0]}:{w[1]}"] = float(np.mean(vals)) if vals else 0.0
         best = max(WEIGHT_GRID, key=lambda w: (tuning[f"{w[0]}:{w[1]}"], w == (1, 1)))
+        # BM25 + dense RRF weights, tuned the same way on dev (windows, the serving strategy).
+        tuning_bm25: dict[str, float] = {}
+        for w in WEIGHT_GRID:
+            vals = []
+            for q in dev:
+                hits = hybrid_hits(routes[q.qid].bm25["window"], routes[q.qid].dense["window"], w)
+                rank = first_rank(item_list(hits), {q.target})
+                vals.append(1.0 / np.log2(rank + 1) if 0 < rank <= 10 else 0.0)
+            tuning_bm25[f"{w[0]}:{w[1]}"] = float(np.mean(vals)) if vals else 0.0
+        best_bm25 = max(WEIGHT_GRID, key=lambda w: (tuning_bm25[f"{w[0]}:{w[1]}"], w == (1, 1)))
         for i, q in enumerate(queries):
-            score_ce(ctx, q, routes[q.qid], best)
+            score_ce(ctx, q, routes[q.qid], best, best_bm25)
             if i % 100 == 0:
                 logger.info("rerank", extra={"done": i, "of": len(queries)})
 
@@ -484,7 +515,7 @@ async def run_e3(
             relevant = groups.get(q.title_group, set()) | {q.target}
             metrics: dict[str, dict[str, float]] = {}
             ranks: dict[str, int] = {}
-            for arm, hits in arms_for(r, best).items():
+            for arm, hits in arms_for(r, best, best_bm25).items():
                 its = item_list(hits)
                 rank = first_rank(its, {q.target})
                 ranks[arm] = rank
@@ -506,7 +537,8 @@ async def run_e3(
                 overlaps.append(ann_overlap(r))
 
         latency_set = [q for q in queries if q.split == "test"][: params.latency_queries]
-        latency = await measure_latency(ctx, latency_set, best)
+        lex, bm25_info = await bm25_snapshot(conn)
+        latency = await measure_latency(ctx, latency_set, best, best_bm25, lex)
     finally:
         await conn.close()
 
@@ -570,11 +602,19 @@ async def run_e3(
             "grid": tuning,
             "chosen": {"fts": best[0], "dense": best[1]},
         },
+        "tuning_bm25_dense": {
+            "metric": "dev nDCG@10 (pooled sets), windows, BM25 + dense weights",
+            "grid": tuning_bm25,
+            "chosen": {"bm25": best_bm25[0], "dense": best_bm25[1]},
+        },
+        "bm25_index": bm25_info,
         "fixed": {
             "rrf_k": RRF_K,
             "depth": DEPTH,
             "main_rerank_candidates": MAIN_CE,
             "default_arm": DEFAULT_ARM,
+            "contender_arm": CONTENDER_ARM,
+            "previous_default_arm": PREVIOUS_DEFAULT_ARM,
             "ef_search": params.ef_search,
             "query_prefix_arms": BGE_QUERY_PREFIX,
         },
@@ -598,6 +638,7 @@ ARM_LABELS = {
     "hybrid": "Hybrid RRF (FTS + dense)",
     "dense_exact": "Dense, exact search",
     "hybrid_bm25_dense": "Hybrid RRF (BM25 + dense)",
+    "hybrid_bm25_dense:window": "Hybrid RRF (BM25 + dense), windows",
 }
 for _d in CE_DEPTHS:
     ARM_LABELS[f"hybrid+ce@{_d}"] = f"Hybrid + cross-encoder (top {_d})"
@@ -605,15 +646,23 @@ for _d in CE_DEPTHS:
 for _d in LEXICAL_CE_DEPTHS:
     ARM_LABELS[f"fts+ce@{_d}:window"] = f"FTS + cross-encoder (top {_d}), windows"
     ARM_LABELS[f"bm25+ce@{_d}:window"] = f"BM25 + cross-encoder (top {_d}), windows"
-ARM_LABELS[DEFAULT_ARM] += " **(default)**"
+    ARM_LABELS[f"bm25+dense+ce@{_d}:window"] = (
+        f"BM25 + dense RRF + cross-encoder (top {_d}), windows"
+    )
+ARM_LABELS[DEFAULT_ARM] += " **(default, provisional)**"
+ARM_LABELS[CONTENDER_ARM] += " (contender)"
+ARM_LABELS[PREVIOUS_DEFAULT_ARM] += " (P3a default)"
 MAIN_ARMS = ("bm25", "fts", "dense", "hybrid", "hybrid+ce@20", "hybrid+ce@50")
 CHUNK_ARMS = (
     "bm25:window",
     "fts:window",
     "dense:window",
     "hybrid:window",
+    "hybrid_bm25_dense:window",
     "bm25+ce@20:window",
     "bm25+ce@50:window",
+    "bm25+dense+ce@20:window",
+    "bm25+dense+ce@50:window",
     "fts+ce@20:window",
     "fts+ce@50:window",
     "hybrid+ce@20:window",
@@ -639,15 +688,17 @@ OTHER_ARMS = (
 )
 # Arms compared head to head with the default (owner review of P3a, item 1).
 VS_DEFAULT_ARMS = (
+    CONTENDER_ARM,
+    "bm25+dense+ce@50:window",
+    "bm25+ce@50:window",
+    PREVIOUS_DEFAULT_ARM,
     "hybrid+ce@20:window",
     "hybrid+ce@100:window",
     "fts+ce@20:window",
     "fts+ce@50:window",
-    "bm25+ce@20:window",
-    "bm25+ce@50:window",
     "bm25:window",
+    "hybrid_bm25_dense:window",
     "fts:window",
-    "hybrid+ce@50",
 )
 
 
@@ -740,9 +791,14 @@ def render_report(
         "- Item-level metrics: the chunk list is deduplicated to items in order; strict relevance "
         "is the source item only. 95% bootstrap CIs over queries; Δ columns are paired differences "
         "against hybrid RRF, or against the default where stated (`*` = CI excludes 0).",
-        f"- Default arm: `{result['fixed'].get('default_arm', DEFAULT_ARM)}` (windows, hybrid RRF, "
+        "- Default arm (provisional, ADR-0014): "
+        f"`{result['fixed'].get('default_arm', DEFAULT_ARM)}` (windows, in-process BM25, "
         "cross-encoder on the top "
-        f"{result['fixed']['main_rerank_candidates']}). `:prefix` arms encode the query with the "
+        f"{result['fixed']['main_rerank_candidates']}); contender "
+        f"`{result['fixed'].get('contender_arm', CONTENDER_ARM)}` (BM25 + dense RRF, weights tuned "
+        f"on dev: {json.dumps(result.get('tuning_bm25_dense', {}).get('chosen'))}). The choice "
+        "between them is made in P3b on the human-checked FR-K5 questions. `:prefix` arms encode "
+        "the query with the "
         f"bge query instruction from the model card (`{BGE_QUERY_PREFIX.strip()}`); passages are "
         "encoded without it.",
         "",
@@ -812,12 +868,24 @@ def render_report(
         "| Pipeline | embed | fts | ann | bm25 | fuse | rerank | total |",
         "|---|---|---|---|---|---|---|---|",
     ]
+    bi = result.get("bm25_index")
     for name, stages in result["latency"].items():
         cells = []
         for st in ("embed", "fts", "ann", "bm25", "fuse", "rerank", "total"):
             v = stages.get(st)
             cells.append(f"{v['p50_ms']:.1f} / {v['p95_ms']:.1f}" if v else "—")
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    if bi:
+        lines += [
+            "",
+            "`fts*` and `hybrid*` pipelines use Postgres FTS, the degraded fallback of the "
+            "lexical route; `bm25*` pipelines use the in-process BM25 snapshot "
+            f"(`{bi['identity']}`, "
+            f"{bi['chunks']:,} windows, built in {bi['build_s']:.1f} s including the load from "
+            "Postgres). The freshness check (chunk-set checksum query) took "
+            f"{bi['freshness_check_ms']:.0f} ms; it runs at startup and on refresh, not per "
+            "request.",
+        ]
     lines += [
         "",
         "## Limitations",
@@ -899,7 +967,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.latency_only is not None:
         stored = json.loads((args.latency_only / "results.json").read_text(encoding="utf-8"))
-        stored["latency"] = asyncio.run(
+        stored |= asyncio.run(
             latency_only(
                 stored,
                 dsn=settings.postgres_dsn_asyncpg,

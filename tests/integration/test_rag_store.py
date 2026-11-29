@@ -218,3 +218,83 @@ def test_FR_K1_bulk_path_rebuilds_identical_hnsw_index(dsn: str) -> None:
     cfg = Config(str(REPO / "alembic.ini"))
     cfg.set_main_option("sqlalchemy.url", dsn.replace("postgresql://", "postgresql+asyncpg://", 1))
     command.check(cfg)  # the rebuilt index still matches migration 0002
+
+
+# ----------------------------------------------- BM25 snapshot freshness and FTS fallback
+
+
+def test_FR_K2_bm25_snapshot_is_tied_to_the_chunk_set_checksum(dsn: str) -> None:
+    from commerce_agent.rag.bm25 import BM25Lexical
+
+    async def go() -> None:
+        conn = await store.connect(dsn, connect_timeout_s=10, command_timeout_s=60)
+        try:
+            lex = BM25Lexical()
+            assert await lex.refresh(conn, "kind") is True  # first build
+            snap = lex.snapshot("kind")
+            assert snap is not None and snap.checksum == await store.chunk_set_checksum(
+                conn, "kind"
+            )
+            assert await lex.refresh(conn, "kind") is False  # fresh: no rebuild
+            hits = await lex.search("kart racing", 5, ChunkFilter("kind"))
+            assert hits and hits[0].item_id == "A1"
+
+            # Edit one chunk's text: the checksum changes and the snapshot is stale.
+            await conn.execute(
+                "UPDATE item_chunks SET text = text || ' zebra' "
+                "WHERE chunk_id = (SELECT min(chunk_id) FROM item_chunks WHERE item_id = 'A3' "
+                "AND strategy = 'kind')"
+            )
+            assert not await lex.is_fresh(conn, "kind")
+            assert await lex.refresh(conn, "kind") is True  # rebuilt
+            assert [h.item_id for h in await lex.search("zebra", 5, ChunkFilter("kind"))] == ["A3"]
+            # A filter column change (price) is also detected.
+            await conn.execute("UPDATE item_chunks SET price = 1 WHERE item_id = 'A2'")
+            assert not await lex.is_fresh(conn, "kind")
+        finally:
+            await conn.close()
+
+    asyncio.run(go())
+    asyncio.run(_restore(dsn))
+
+
+async def _restore(dsn: str) -> None:
+    conn = await store.connect(dsn, connect_timeout_s=10, command_timeout_s=60)
+    try:
+        await conn.execute("DELETE FROM item_chunks")
+    finally:
+        await conn.close()
+    await _load(dsn)
+
+
+def test_FR_K2_retriever_falls_back_to_postgres_fts_when_bm25_is_not_ready(dsn: str) -> None:
+    from commerce_agent.rag.bm25 import BM25Lexical
+    from commerce_agent.rag.retrieval import FTS_FALLBACK, RetrievalConfig, Retriever
+
+    async def go() -> None:
+        await _load(dsn)
+        conn = await store.connect(dsn, connect_timeout_s=10, command_timeout_s=60)
+        try:
+            lex = BM25Lexical()
+            retr = Retriever.for_postgres(conn, PgVectorIndex(conn), ENC, bm25=lex)
+            cfg = RetrievalConfig(mode="hybrid", depth=5, weights={"lexical": 1, "dense": 0.5})
+            flt = ChunkFilter("kind", category="PC")
+
+            cold = await retr.retrieve("kart racing", cfg, flt)  # snapshot not built yet
+            assert cold.degraded == [FTS_FALLBACK] and cold.lexical_backend == "fts"
+            assert "fts" in cold.timings_ms and cold.chunks[0].item_id == "A1"
+            assert {c.item_id for c in cold.chunks} <= {"A1", "A3"}  # SQL filter applied
+
+            await lex.refresh(conn, "kind")
+            warm = await retr.retrieve("kart racing", cfg, flt)
+            assert warm.degraded == [] and warm.lexical_backend == "bm25"
+            assert warm.chunks[0].item_id == "A1"
+            assert {c.item_id for c in warm.chunks} <= {"A1", "A3"}  # same filter in process
+
+            lex.invalidate("kind")  # e.g. stale snapshot dropped during a rebuild
+            again = await retr.retrieve("kart racing", cfg, flt)
+            assert again.degraded == [FTS_FALLBACK]
+        finally:
+            await conn.close()
+
+    asyncio.run(go())

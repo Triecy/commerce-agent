@@ -9,13 +9,19 @@ import numpy as np
 import pytest
 
 from commerce_agent.common.embedding import HashingEncoder
+from commerce_agent.rag.bm25 import (
+    BM25Index,
+    BM25Lexical,
+    BM25Snapshot,
+    LexicalUnavailableError,
+    tokenize,
+)
 from commerce_agent.rag.chunking import ItemDoc, chunk_by_kind
-from commerce_agent.rag.eval.bm25 import BM25Index, tokenize
 from commerce_agent.rag.eval.e3 import first_rank, item_list, per_query_metrics, reranked
 from commerce_agent.rag.eval.labels import build_labels, candidate_sentences, title_group
 from commerce_agent.rag.index import ChunkFilter, ChunkMeta, Hit, InMemoryVectorIndex
 from commerce_agent.rag.rerank import OverlapReranker
-from commerce_agent.rag.retrieval import RetrievalConfig, Retriever, rrf
+from commerce_agent.rag.retrieval import FTS_FALLBACK, RetrievalConfig, Retriever, rrf
 
 ENC = HashingEncoder(dim_=64)
 
@@ -28,45 +34,71 @@ DOCS = {
 }
 
 
-def _retriever(reranker: OverlapReranker | None = None) -> Retriever:
-    meta = [ChunkMeta(cid, item, "kind", "title") for cid, (item, _) in DOCS.items()]
-    texts = [t for _, t in DOCS.values()]
-    vec_index = InMemoryVectorIndex(meta, ENC.encode(texts))
-    bm25 = BM25Index.build(meta, texts)
+META = [ChunkMeta(cid, item, "kind", "title") for cid, (item, _) in DOCS.items()]
+TEXTS = [t for _, t in DOCS.values()]
 
-    async def lexical(query: str, k: int, flt: ChunkFilter) -> list[Hit]:
-        return bm25.search(query, k, vec_index.mask(flt))
+
+class FtsSpy:
+    """Stand-in for Postgres FTS: same ranking as BM25 here, but counts its calls."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.index = BM25Index.build(META, TEXTS)
+
+    async def __call__(self, query: str, k: int, flt: ChunkFilter) -> list[Hit]:
+        self.calls += 1
+        return self.index.search_filtered(query, k, flt)
+
+
+def _retriever(
+    reranker: OverlapReranker | None = None,
+    bm25: BM25Lexical | None = None,
+    fts: FtsSpy | None = None,
+) -> Retriever:
+    vec_index = InMemoryVectorIndex(META, ENC.encode(TEXTS))
+    if bm25 is None:
+        bm25 = BM25Lexical()
+        bm25.install(BM25Snapshot("kind", "test", BM25Index.build(META, TEXTS), 0.0))
 
     async def lookup(ids: Sequence[str]) -> dict[str, str]:
         return {i: DOCS[i][1] for i in ids}
 
     return Retriever(
-        lexical=lexical, vectors=vec_index, encoder=ENC, texts=lookup, reranker=reranker
+        lexical={"bm25": bm25.search, "fts": fts or FtsSpy()},
+        vectors=vec_index,
+        encoder=ENC,
+        texts=lookup,
+        reranker=reranker,
     )
 
 
 def test_FR_K2_rrf_is_weighted_and_deterministic() -> None:
     a = [Hit("x", "I1", 9), Hit("y", "I2", 8)]
     b = [Hit("y", "I2", 1), Hit("z", "I3", 0.5)]
-    fused = rrf({"fts": a, "dense": b}, {"fts": 1, "dense": 1}, k=60)
+    fused = rrf({"lexical": a, "dense": b}, {"lexical": 1, "dense": 1}, k=60)
     assert [r.chunk_id for r in fused] == ["y", "x", "z"]
-    assert fused[0].ranks == {"fts": 2, "dense": 1}
-    only_dense = rrf({"fts": a, "dense": b}, {"fts": 0, "dense": 1}, k=60)
+    assert fused[0].ranks == {"lexical": 2, "dense": 1}
+    only_dense = rrf({"lexical": a, "dense": b}, {"lexical": 0, "dense": 1}, k=60)
     assert [r.chunk_id for r in only_dense] == ["y", "z"]
-    tie = rrf({"fts": [Hit("b", "I", 1)], "dense": [Hit("a", "I", 1)]}, {"fts": 1, "dense": 1}, 60)
+    tie = rrf(
+        {"lexical": [Hit("b", "I", 1)], "dense": [Hit("a", "I", 1)]},
+        {"lexical": 1, "dense": 1},
+        60,
+    )
     assert [r.chunk_id for r in tie] == ["a", "b"]
 
 
-@pytest.mark.parametrize("mode", ["fts", "dense", "hybrid"])
+@pytest.mark.parametrize("mode", ["lexical", "dense", "hybrid"])
 def test_FR_K2_retriever_modes_report_stage_timings(mode: str) -> None:
     res = asyncio.run(_retriever().retrieve("kart racing", RetrievalConfig(mode=mode, depth=5)))  # type: ignore[arg-type]
     assert res.chunks, mode
     expected = {
-        "fts": {"fts"},
+        "lexical": {"bm25"},
         "dense": {"embed", "ann"},
-        "hybrid": {"fts", "embed", "ann", "fuse"},
+        "hybrid": {"bm25", "embed", "ann", "fuse"},
     }
     assert expected[mode] <= set(res.timings_ms) and "total" in res.timings_ms
+    assert res.degraded == [] and "fts" not in res.timings_ms
     if mode != "dense":  # both chunks containing "kart" and "racing" lead
         assert {c.item_id for c in res.chunks[:2]} == {"I1", "I4"}
 
@@ -179,3 +211,104 @@ def test_FR_K3_realign_copies_misaligned_tensors() -> None:
     module.weight.data = base[1:].view(2, 4)  # offset by one float: not 64-byte aligned
     assert realign_parameters(module) >= 1
     assert module.weight.data_ptr() % 4 == 0 and module.weight.is_contiguous()
+
+
+# --------------------------------------------------------------- BM25 route + FTS fallback
+
+
+def test_FR_K2_bm25_not_ready_falls_back_to_fts_and_reports_degraded() -> None:
+    fts = FtsSpy()
+    retr = _retriever(bm25=BM25Lexical(), fts=fts)  # no snapshot installed
+    res = asyncio.run(retr.retrieve("kart racing", RetrievalConfig(mode="hybrid", depth=5)))
+    assert fts.calls == 1
+    assert res.degraded == [FTS_FALLBACK] and res.lexical_backend == "fts"
+    assert "fts" in res.timings_ms and "bm25" not in res.timings_ms
+    assert {c.item_id for c in res.chunks[:2]} == {"I1", "I4"}
+
+
+def test_FR_K2_bm25_failure_falls_back_to_fts() -> None:
+    class Broken(BM25Lexical):
+        async def search(self, query: str, k: int, flt: ChunkFilter) -> list[Hit]:
+            raise MemoryError("simulated")
+
+    fts = FtsSpy()
+    res = asyncio.run(
+        _retriever(bm25=Broken(), fts=fts).retrieve("kart", RetrievalConfig(mode="lexical"))
+    )
+    assert fts.calls == 1 and res.degraded == [FTS_FALLBACK]
+
+
+def test_FR_K2_healthy_bm25_does_not_touch_fts() -> None:
+    fts = FtsSpy()
+    res = asyncio.run(_retriever(fts=fts).retrieve("kart", RetrievalConfig(mode="lexical")))
+    assert fts.calls == 0 and res.lexical_backend == "bm25" and res.degraded == []
+
+
+def test_FR_K2_fts_failure_is_not_swallowed() -> None:
+    async def broken_fts(query: str, k: int, flt: ChunkFilter) -> list[Hit]:
+        raise ConnectionError("db down")
+
+    vec_index = InMemoryVectorIndex(META, ENC.encode(TEXTS))
+
+    async def lookup(ids: Sequence[str]) -> dict[str, str]:
+        return {}
+
+    retr = Retriever(
+        lexical={"bm25": BM25Lexical().search, "fts": broken_fts},
+        vectors=vec_index,
+        encoder=ENC,
+        texts=lookup,
+    )
+    with pytest.raises(ConnectionError):
+        asyncio.run(retr.retrieve("kart", RetrievalConfig(mode="lexical")))
+    # Explicitly asking for FTS (the fallback) also surfaces its failure.
+    with pytest.raises(ConnectionError):
+        asyncio.run(retr.retrieve("kart", RetrievalConfig(mode="lexical", lexical="fts")))
+
+
+def test_FR_K2_bm25_lexical_raises_when_not_ready() -> None:
+    lex = BM25Lexical()
+    assert not lex.ready("window")
+    with pytest.raises(LexicalUnavailableError):
+        asyncio.run(lex.search("kart", 5, ChunkFilter("window")))
+
+
+FILTER_META = [
+    ChunkMeta("w1", "I1", "window", "window", ("Video Games", "PC"), 19.99),
+    ChunkMeta("w2", "I2", "window", "window", ("Video Games", "Nintendo Switch"), 39.99),
+    ChunkMeta("w3", "I3", "window", "window", ("Video Games", "PC", "Accessories"), None),
+    ChunkMeta("w4", "I4", "window", "review", ("Video Games",), 5.0),
+]
+
+
+@pytest.mark.parametrize(
+    "flt",
+    [
+        ChunkFilter("window"),
+        ChunkFilter("window", category="PC"),
+        ChunkFilter("window", category="Accessories"),
+        ChunkFilter("window", category="Unknown"),
+        ChunkFilter("window", price_min=10),
+        ChunkFilter("window", price_max=20),
+        ChunkFilter("window", price_min=10, price_max=30, category="PC"),
+        ChunkFilter("window", kinds=("review",)),
+        ChunkFilter("window", kinds=("nope",)),
+        ChunkFilter("window", exclude_chunk_ids=("w1", "missing")),
+    ],
+)
+def test_FR_K2_bm25_mask_matches_sql_filter_semantics(flt: ChunkFilter) -> None:
+    """The vectorized BM25 mask selects what the reference (SQL-equivalent) mask selects."""
+    texts = ["kart"] * len(FILTER_META)
+    reference = InMemoryVectorIndex(FILTER_META, ENC.encode(texts)).mask(flt)
+    assert BM25Index.build(FILTER_META, texts).mask(flt).tolist() == reference.tolist()
+
+
+def test_FR_K2_bm25_mask_rejects_other_strategy() -> None:
+    index = BM25Index.build(FILTER_META, ["kart"] * len(FILTER_META))
+    with pytest.raises(ValueError, match="index holds"):
+        index.mask(ChunkFilter("kind"))
+
+
+def test_FR_K2_bm25_identity_names_parameters() -> None:
+    index = BM25Index.build(FILTER_META, ["kart"] * len(FILTER_META))
+    assert index.identity.startswith("bm25:k1=1.2:b=0.75:")

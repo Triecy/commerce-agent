@@ -116,14 +116,18 @@ def test_FR_K5_e3_runs_end_to_end_and_records_hold_no_text(dsn: str, tmp_path: P
     ):
         assert arm in meta_arms
     assert "fts+ce@20:window" in by_set["metadata"]["vs_default"]
-    assert "hybrid+ce@50:window" not in by_set["metadata"]["vs_default"]  # the default
+    assert "bm25+ce@20:window" not in by_set["metadata"]["vs_default"]  # the default
     ann = result["ann_recall@10_vs_exact"]
     assert set(ann) == {"ef40", "ef100", "ef200", "ef400", "serving"}
     assert set(result["latency"]) >= {
         "fts+ce@20:window",
-        "hybrid+ce@20:window",
-        "bm25+ce@20:window (in-process)",
+        "bm25+ce@20:window",
+        "bm25+dense+ce@20:window",
     }
+    for name, stages in result["latency"].items():
+        assert ("bm25" in stages) == name.startswith("bm25"), name
+    assert result["bm25_index"]["fresh_after_build"] is True
+    assert "bm25+dense+ce@20:window" in by_set["metadata"]["vs_default"]
     allowed = {
         "qid",
         "set",

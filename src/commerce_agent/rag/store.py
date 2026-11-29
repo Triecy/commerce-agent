@@ -259,6 +259,48 @@ async def load_all_chunks(
     return meta, texts, vectors
 
 
+# Every column the BM25 snapshot depends on (text and the filter columns), per chunk.
+_CHECKSUM_SQL = (
+    "SELECT count(*) AS n, coalesce(md5(string_agg(md5(concat_ws('|', chunk_id, item_id, kind, "
+    "coalesce(price::text, ''), coalesce(array_to_string(category_path, '>'), ''), text)), '' "
+    "ORDER BY chunk_id)), '') AS h FROM item_chunks WHERE strategy = $1"
+)
+
+
+async def chunk_set_checksum(conn: asyncpg.Connection, strategy: Strategy) -> str:
+    """Checksum of one strategy's chunk set: changes whenever a chunk is added, removed or
+    edited (text, item, kind, price, category). Used to detect a stale BM25 snapshot."""
+    row = await conn.fetchrow(_CHECKSUM_SQL, strategy)
+    if row is None:  # an aggregate always returns one row
+        raise RuntimeError("checksum query returned no row")
+    return f"{row['n']}:{row['h']}"
+
+
+async def load_chunk_texts(
+    conn: asyncpg.Connection, strategy: Strategy
+) -> tuple[str, list[ChunkMeta], list[str]]:
+    """Checksum, metadata and texts read from one consistent snapshot (no embeddings)."""
+    async with conn.transaction(isolation="repeatable_read", readonly=True):
+        checksum = await chunk_set_checksum(conn, strategy)
+        rows = await conn.fetch(
+            "SELECT chunk_id, item_id, strategy, kind, category_path, price, text "
+            "FROM item_chunks WHERE strategy = $1 ORDER BY chunk_id",
+            strategy,
+        )
+    meta = [
+        ChunkMeta(
+            r["chunk_id"],
+            r["item_id"],
+            r["strategy"],
+            r["kind"],
+            tuple(r["category_path"] or ()),
+            float(r["price"]) if r["price"] is not None else None,
+        )
+        for r in rows
+    ]
+    return checksum, meta, [r["text"] for r in rows]
+
+
 def _as_array(value: Any) -> FloatMatrix:
     """pgvector >= 0.5 decodes to ``Vector``; older codecs return numpy arrays."""
     raw = value.to_numpy() if hasattr(value, "to_numpy") else value

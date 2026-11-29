@@ -1,21 +1,28 @@
-"""Hybrid retrieval: full-text + vector, RRF fusion, SQL filters, optional rerank (FR-K2/K3).
+"""Hybrid retrieval: lexical + vector, RRF fusion, filters, optional rerank (FR-K2/K3).
+
+Lexical route (ADR-0014): in-process BM25 (:mod:`commerce_agent.rag.bm25`) is the primary
+backend; Postgres full-text search is the fallback. When BM25 is not ready, stale or
+fails, the retriever uses FTS and reports ``lexical_fts_fallback`` in ``degraded``
+(SPEC §7.2, Flow Q ladder). Both backends apply the same :class:`ChunkFilter`.
 
 Stages and what each one is timed as (E3 reports p50/p95 per stage):
 
-``embed``   encode the query (bge-small, CPU)            -- dense and hybrid only
-``fts``     Postgres full-text search, top ``depth``       -- fts and hybrid
+``bm25``    in-process BM25, top ``depth``                 -- lexical and hybrid
+``fts``     Postgres full-text search, top ``depth``       -- when FTS serves the route
+``embed``   encode the query (bge-small, CPU)              -- dense and hybrid
 ``ann``     pgvector HNSW search, top ``depth``            -- dense and hybrid
 ``fuse``    weighted Reciprocal Rank Fusion                -- hybrid only
 ``rerank``  fetch texts + cross-encoder on the top ``rerank_candidates``; the rest
             stay below them in fused order                 -- when enabled
 
-``score(c) = sum_r w_r / (k + rank_r(c))`` over the routes that returned chunk ``c``;
-ties are broken by ``chunk_id`` so the output is deterministic.
+``score(c) = sum_r w_r / (k + rank_r(c))`` over the routes (``lexical``, ``dense``) that
+returned chunk ``c``; ties are broken by ``chunk_id`` so the output is deterministic.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -25,20 +32,26 @@ import asyncpg
 
 from commerce_agent.common.embedding import TextEncoder
 from commerce_agent.rag import store
+from commerce_agent.rag.bm25 import BM25Lexical
 from commerce_agent.rag.index import ChunkFilter, Hit, VectorIndex
 from commerce_agent.rag.rerank import Reranker
 
-Mode = Literal["fts", "dense", "hybrid"]
+logger = logging.getLogger(__name__)
+
+Mode = Literal["lexical", "dense", "hybrid"]
+LexicalBackend = Literal["bm25", "fts"]
 LexicalSearch = Callable[[str, int, ChunkFilter], Awaitable[list[Hit]]]
 TextLookup = Callable[[Sequence[str]], Awaitable[dict[str, str]]]
+FTS_FALLBACK = "lexical_fts_fallback"
 
 
 @dataclass(frozen=True, slots=True)
 class RetrievalConfig:
     mode: Mode = "hybrid"
+    lexical: LexicalBackend = "bm25"
     depth: int = 50
     rrf_k: float = 60.0
-    weights: Mapping[str, float] = field(default_factory=lambda: {"fts": 1.0, "dense": 1.0})
+    weights: Mapping[str, float] = field(default_factory=lambda: {"lexical": 1.0, "dense": 1.0})
     rerank: bool = False
     rerank_candidates: int = 50
     top_k: int = 20
@@ -61,6 +74,8 @@ class Retrieved:
 class RetrievalResult:
     chunks: list[Retrieved]
     timings_ms: dict[str, float]
+    degraded: list[str] = field(default_factory=list)
+    lexical_backend: str | None = None  # the backend that actually served the lexical route
 
 
 def rrf(
@@ -89,13 +104,15 @@ class Retriever:
     def __init__(
         self,
         *,
-        lexical: LexicalSearch,
+        lexical: Mapping[str, LexicalSearch],
         vectors: VectorIndex,
         encoder: TextEncoder,
         texts: TextLookup,
         reranker: Reranker | None = None,
     ) -> None:
-        self.lexical = lexical
+        """``lexical`` maps backend names (``bm25``, ``fts``) to search functions; ``fts``
+        is the fallback when the configured backend is unavailable."""
+        self.lexical = dict(lexical)
         self.vectors = vectors
         self.encoder = encoder
         self.texts = texts
@@ -108,17 +125,46 @@ class Retriever:
         vectors: VectorIndex,
         encoder: TextEncoder,
         reranker: Reranker | None = None,
+        bm25: BM25Lexical | None = None,
     ) -> Retriever:
-        async def lexical(query: str, k: int, flt: ChunkFilter) -> list[Hit]:
+        async def fts(query: str, k: int, flt: ChunkFilter) -> list[Hit]:
             return await store.fts_search(conn, query, k, flt)
 
         async def texts(ids: Sequence[str]) -> dict[str, str]:
             rows = await store.fetch_chunks(conn, ids)
             return {cid: str(row["text"]) for cid, row in rows.items()}
 
+        lexical: dict[str, LexicalSearch] = {"fts": fts}
+        if bm25 is not None:
+            lexical["bm25"] = bm25.search
         return cls(
             lexical=lexical, vectors=vectors, encoder=encoder, texts=texts, reranker=reranker
         )
+
+    async def _lexical(
+        self, query: str, cfg: RetrievalConfig, flt: ChunkFilter, timings: dict[str, float]
+    ) -> tuple[list[Hit], str, list[str]]:
+        primary = self.lexical.get(cfg.lexical)
+        if primary is not None:
+            t = time.perf_counter()
+            try:
+                hits = await primary(query, cfg.depth, flt)
+            except Exception as exc:  # fail open to FTS (read path, SPEC §7.2)
+                if cfg.lexical == "fts" or "fts" not in self.lexical:
+                    raise
+                logger.warning(
+                    "lexical backend failed; falling back to FTS",
+                    extra={"backend": cfg.lexical, "error": type(exc).__name__},
+                )
+            else:
+                timings[cfg.lexical] = (time.perf_counter() - t) * 1000
+                return hits, cfg.lexical, []
+        if "fts" not in self.lexical:
+            raise LookupError(f"lexical backend {cfg.lexical!r} is not configured")
+        t = time.perf_counter()
+        hits = await self.lexical["fts"](query, cfg.depth, flt)
+        timings["fts"] = (time.perf_counter() - t) * 1000
+        return hits, "fts", ([] if cfg.lexical == "fts" else [FTS_FALLBACK])
 
     async def retrieve(
         self, query: str, cfg: RetrievalConfig, flt: ChunkFilter | None = None
@@ -126,14 +172,14 @@ class Retriever:
         flt = flt or ChunkFilter()
         timings: dict[str, float] = {}
         routes: dict[str, list[Hit]] = {}
+        degraded: list[str] = []
+        backend: str | None = None
 
         def lap(stage: str, start: float) -> None:
             timings[stage] = (time.perf_counter() - start) * 1000
 
-        if cfg.mode in ("fts", "hybrid"):
-            t = time.perf_counter()
-            routes["fts"] = await self.lexical(query, cfg.depth, flt)
-            lap("fts", t)
+        if cfg.mode in ("lexical", "hybrid"):
+            routes["lexical"], backend, degraded = await self._lexical(query, cfg, flt, timings)
         if cfg.mode in ("dense", "hybrid"):
             t = time.perf_counter()
             qvec = self.encoder.encode([cfg.query_prefix + query])[0]
@@ -147,7 +193,7 @@ class Retriever:
             fused = rrf(routes, cfg.weights, cfg.rrf_k)
             lap("fuse", t)
         else:
-            name = "fts" if cfg.mode == "fts" else "dense"
+            name = "lexical" if cfg.mode == "lexical" else "dense"
             fused = _single(name, routes[name])
 
         if cfg.rerank:
@@ -158,7 +204,7 @@ class Retriever:
             fused = head + fused[cfg.rerank_candidates :]  # the tail keeps its fused order
             lap("rerank", t)
         timings["total"] = sum(timings.values())
-        return RetrievalResult(fused[: cfg.top_k], timings)
+        return RetrievalResult(fused[: cfg.top_k], timings, degraded, backend)
 
     async def _rerank(
         self, reranker: Reranker, query: str, candidates: list[Retrieved]
