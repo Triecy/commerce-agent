@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
 DEFAULT_DIM = 384
+# Query-side instruction for short-query -> passage retrieval, from the model card of the
+# pinned revision. Passages are encoded without it.
+BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 FloatMatrix = npt.NDArray[np.float32]
 

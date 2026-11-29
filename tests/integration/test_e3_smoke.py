@@ -106,6 +106,24 @@ def test_FR_K5_e3_runs_end_to_end_and_records_hold_no_text(dsn: str, tmp_path: P
     assert by_set["metadata"]["arms"]["hybrid"]["recall@10"]["mean"] > 0
     assert "hybrid+ce@50" in by_set["heldout"]["arms"]
     assert set(result["latency"]["hybrid+ce@50"]) >= {"embed", "fts", "ann", "fuse", "rerank"}
+    meta_arms = by_set["metadata"]["arms"]
+    for arm in (
+        "hybrid+ce@20:window",
+        "fts+ce@20:window",
+        "bm25+ce@50:window",
+        "dense:prefix:window",
+        "hybrid+ce@20:prefix:window",
+    ):
+        assert arm in meta_arms
+    assert "fts+ce@20:window" in by_set["metadata"]["vs_default"]
+    assert "hybrid+ce@50:window" not in by_set["metadata"]["vs_default"]  # the default
+    ann = result["ann_recall@10_vs_exact"]
+    assert set(ann) == {"ef40", "ef100", "ef200", "ef400", "serving"}
+    assert set(result["latency"]) >= {
+        "fts+ce@20:window",
+        "hybrid+ce@20:window",
+        "bm25+ce@20:window (in-process)",
+    }
     allowed = {
         "qid",
         "set",

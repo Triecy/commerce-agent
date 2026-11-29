@@ -42,6 +42,7 @@ class RetrievalConfig:
     rerank: bool = False
     rerank_candidates: int = 50
     top_k: int = 20
+    query_prefix: str = ""  # prepended to the query before encoding (dense route only)
 
     def __post_init__(self) -> None:
         if self.depth < 1 or self.top_k < 1 or self.rerank_candidates < 1:
@@ -135,7 +136,7 @@ class Retriever:
             lap("fts", t)
         if cfg.mode in ("dense", "hybrid"):
             t = time.perf_counter()
-            qvec = self.encoder.encode([query])[0]
+            qvec = self.encoder.encode([cfg.query_prefix + query])[0]
             lap("embed", t)
             t = time.perf_counter()
             routes["dense"] = await self.vectors.search(qvec, cfg.depth, flt)

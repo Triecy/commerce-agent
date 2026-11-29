@@ -43,7 +43,11 @@ from typing import Any
 import numpy as np
 
 from commerce_agent.common.config import get_settings
-from commerce_agent.common.embedding import SentenceTransformerEncoder, TextEncoder
+from commerce_agent.common.embedding import (
+    BGE_QUERY_PREFIX,
+    SentenceTransformerEncoder,
+    TextEncoder,
+)
 from commerce_agent.common.logging import configure_logging
 from commerce_agent.experiments import runinfo
 from commerce_agent.rag import store
@@ -52,7 +56,7 @@ from commerce_agent.rag.eval.bm25 import BM25Index
 from commerce_agent.rag.eval.labels import LabeledQuery, build_labels, group_members
 from commerce_agent.rag.index import ChunkFilter, Hit, InMemoryVectorIndex, PgVectorIndex
 from commerce_agent.rag.rerank import CrossEncoderReranker, Reranker
-from commerce_agent.rag.retrieval import RetrievalConfig, Retrieved, Retriever, rrf
+from commerce_agent.rag.retrieval import Mode, RetrievalConfig, Retrieved, Retriever, rrf
 from commerce_agent.rec.eval.bootstrap import bootstrap_mean, paired_difference
 
 logger = logging.getLogger(__name__)
@@ -61,7 +65,14 @@ STRATEGIES: tuple[Strategy, ...] = ("kind", "window")
 DEPTH = 100
 RRF_K = 60.0
 CE_DEPTHS = (20, 50, 100)
+LEXICAL_CE_DEPTHS = (20, 50)
+# Owner review of P3a: rerank 20 unless the paired CI shows a loss against 50. On windows
+# it does (E3 report), so the default stays at 50; 20 is reported as an arm.
 MAIN_CE = 50
+PREFIX_CE = 20  # the bge-instruction arm is reranked at 20 and compared with hybrid+ce@20
+DEFAULT_ARM = f"hybrid+ce@{MAIN_CE}:window"
+ANN_EFS = (40, 100, 200, 400)
+ANN_K = 10
 WEIGHT_GRID: tuple[tuple[float, float], ...] = ((1, 1), (1, 0.5), (0.5, 1), (1, 2), (2, 1))
 KS = (1, 5, 10, 20)
 PRIVATE_DIR = Path("data/private/e3")
@@ -85,7 +96,8 @@ class Routes:
     dense: dict[str, list[Hit]] = field(default_factory=dict)
     exact: dict[str, list[Hit]] = field(default_factory=dict)
     bm25: dict[str, list[Hit]] = field(default_factory=dict)
-    dense_ef40: list[Hit] = field(default_factory=list)
+    dense_prefix: dict[str, list[Hit]] = field(default_factory=dict)  # bge query instruction
+    ann_k10: dict[int, list[Hit]] = field(default_factory=dict)  # ef_search -> top-10 (kind)
     ce: dict[str, float] = field(default_factory=dict)  # chunk_id -> cross-encoder score
 
 
@@ -137,7 +149,9 @@ class E3Context:
     params: E3Params
 
 
-async def compute_routes(ctx: E3Context, q: LabeledQuery, qvec: np.ndarray) -> Routes:
+async def compute_routes(
+    ctx: E3Context, q: LabeledQuery, qvec: np.ndarray, qvec_prefix: np.ndarray
+) -> Routes:
     """All retrieval routes for one query (no cross-encoder yet)."""
     r = Routes()
     ann = PgVectorIndex(ctx.conn, ef_search=ctx.params.ef_search)
@@ -166,15 +180,34 @@ async def compute_routes(ctx: E3Context, q: LabeledQuery, qvec: np.ndarray) -> R
             mask = index.mask(flt)
             r.exact[name] = index.search_masked(qvec, DEPTH, mask)
             r.bm25[name] = ctx.bm25[name].search(q.query, DEPTH, mask)
-    r.dense_ef40 = await PgVectorIndex(ctx.conn, ef_search=40).search(qvec, DEPTH, variants[0][1])
+            r.dense_prefix[name] = await ann.search(qvec_prefix, DEPTH, flt)
+    # HNSW recall curve. LIMIT must not exceed ef_search: with iterative scan on, a LIMIT
+    # above ef_search makes pgvector run extra scan rounds, so "ef_search 40, LIMIT 100"
+    # searches more of the graph than "ef_search 100, LIMIT 100" (see the E3 report).
+    for ef in ANN_EFS:
+        r.ann_k10[ef] = await PgVectorIndex(ctx.conn, ef_search=ef).search(
+            qvec, ANN_K, variants[0][1]
+        )
     return r
 
 
 def score_ce(ctx: E3Context, q: LabeledQuery, r: Routes, weights: tuple[float, float]) -> None:
-    """Cross-encoder scores for every chunk a reranked arm can see (top 100 fused)."""
+    """Cross-encoder scores for every chunk a reranked arm can see.
+
+    Both strategies: the top 100 of hybrid RRF. Windows also: the top 50 of FTS and of
+    BM25 (lexical + CE arms) and the top ``PREFIX_CE`` of hybrid with the bge query
+    instruction.
+    """
     for s in STRATEGIES:
-        top = hybrid_hits(r.fts[s], r.dense[s], weights)[: max(CE_DEPTHS)]
-        todo = [h.chunk_id for h in top if h.chunk_id not in r.ce]
+        pools: list[Sequence[Hit]] = [hybrid_hits(r.fts[s], r.dense[s], weights)[: max(CE_DEPTHS)]]
+        if s == "window":
+            pools += [
+                r.fts[s][: max(LEXICAL_CE_DEPTHS)],
+                r.bm25[s][: max(LEXICAL_CE_DEPTHS)],
+                hybrid_hits(r.fts[s], r.dense_prefix[s], weights)[:PREFIX_CE],
+            ]
+        seen = (h.chunk_id for pool in pools for h in pool)
+        todo = [c for c in dict.fromkeys(seen) if c not in r.ce]
         scores = ctx.reranker.score(q.query, [ctx.texts[s][c] for c in todo])
         r.ce.update(zip(todo, scores, strict=True))
 
@@ -189,10 +222,15 @@ def arms_for(r: Routes, w: tuple[float, float]) -> dict[str, list[Hit]]:
         out[f"dense{sfx}"] = r.dense[s]
         out[f"hybrid{sfx}"] = hyb
         for d in CE_DEPTHS:
-            if s == "kind" or d == MAIN_CE:
-                out[f"hybrid+ce@{d}{sfx}"] = reranked(hyb, r.ce, d)
+            out[f"hybrid+ce@{d}{sfx}"] = reranked(hyb, r.ce, d)
+        out[f"dense:prefix{sfx}"] = r.dense_prefix[s]
+    for d in LEXICAL_CE_DEPTHS:
+        out[f"fts+ce@{d}:window"] = reranked(r.fts["window"], r.ce, d)
+        out[f"bm25+ce@{d}:window"] = reranked(r.bm25["window"], r.ce, d)
+    hyb_prefix = hybrid_hits(r.fts["window"], r.dense_prefix["window"], w)
+    out["hybrid:prefix:window"] = hyb_prefix
+    out[f"hybrid+ce@{PREFIX_CE}:prefix:window"] = reranked(hyb_prefix, r.ce, PREFIX_CE)
     out["dense_exact"] = r.exact["kind"]
-    out["dense_hnsw_ef40"] = r.dense_ef40
     out["hybrid_bm25_dense"] = hybrid_hits(r.bm25["kind"], r.dense["kind"], w)
     out["hybrid:no-reviews"] = hybrid_hits(r.fts["kind-no-reviews"], r.dense["kind-no-reviews"], w)
     if "kind-oracle-category" in r.fts:
@@ -202,14 +240,17 @@ def arms_for(r: Routes, w: tuple[float, float]) -> dict[str, list[Hit]]:
     return out
 
 
-def ann_overlap(r: Routes, k: int = 10) -> dict[str, float]:
+def ann_overlap(r: Routes, k: int = ANN_K) -> dict[str, float]:
+    """Share of the exact top-k found by HNSW: per ef_search (LIMIT k), and as served."""
     exact = {h.chunk_id for h in r.exact["kind"][:k]}
     if not exact:
         return {}
-    return {
-        "ef100": len(exact & {h.chunk_id for h in r.dense["kind"][:k]}) / len(exact),
-        "ef40": len(exact & {h.chunk_id for h in r.dense_ef40[:k]}) / len(exact),
+    out = {
+        f"ef{ef}": len(exact & {h.chunk_id for h in hits[:k]}) / len(exact)
+        for ef, hits in r.ann_k10.items()
     }
+    out["serving"] = len(exact & {h.chunk_id for h in r.dense["kind"][:k]}) / len(exact)
+    return out
 
 
 def summarize(
@@ -248,36 +289,27 @@ async def measure_latency(
         ctx.conn, PgVectorIndex(ctx.conn, ef_search=ctx.params.ef_search), ctx.encoder, ctx.reranker
     )
     w = {"fts": weights[0], "dense": weights[1]}
+
+    def make_cfg(mode: Mode, rerank: int = 0) -> RetrievalConfig:
+        return RetrievalConfig(
+            mode=mode,
+            depth=DEPTH,
+            top_k=DEPTH,
+            weights=w,
+            rerank=rerank > 0,
+            rerank_candidates=rerank or MAIN_CE,
+        )
+
     configs: dict[str, tuple[RetrievalConfig, Strategy]] = {
-        "fts": (RetrievalConfig(mode="fts", depth=DEPTH, top_k=DEPTH), "kind"),
-        "dense": (RetrievalConfig(mode="dense", depth=DEPTH, top_k=DEPTH), "kind"),
-        "hybrid": (RetrievalConfig(mode="hybrid", depth=DEPTH, top_k=DEPTH, weights=w), "kind"),
-        f"hybrid+ce@{MAIN_CE}": (
-            RetrievalConfig(
-                mode="hybrid",
-                depth=DEPTH,
-                top_k=DEPTH,
-                weights=w,
-                rerank=True,
-                rerank_candidates=MAIN_CE,
-            ),
-            "kind",
-        ),
-        "hybrid:window": (
-            RetrievalConfig(mode="hybrid", depth=DEPTH, top_k=DEPTH, weights=w),
-            "window",
-        ),
-        f"hybrid+ce@{MAIN_CE}:window": (
-            RetrievalConfig(
-                mode="hybrid",
-                depth=DEPTH,
-                top_k=DEPTH,
-                weights=w,
-                rerank=True,
-                rerank_candidates=MAIN_CE,
-            ),
-            "window",
-        ),
+        "fts": (make_cfg("fts"), "kind"),
+        "dense": (make_cfg("dense"), "kind"),
+        "hybrid": (make_cfg("hybrid"), "kind"),
+        "hybrid+ce@50": (make_cfg("hybrid", 50), "kind"),
+        "fts:window": (make_cfg("fts"), "window"),
+        "hybrid:window": (make_cfg("hybrid"), "window"),
+        "fts+ce@20:window": (make_cfg("fts", 20), "window"),
+        "hybrid+ce@20:window": (make_cfg("hybrid", 20), "window"),
+        "hybrid+ce@50:window": (make_cfg("hybrid", 50), "window"),
     }
     out: dict[str, Any] = {}
     for name, (cfg, strategy) in configs.items():
@@ -288,6 +320,48 @@ async def measure_latency(
             res = await retr.retrieve(q.query, cfg, ChunkFilter(strategy))
             for stage, ms in res.timings_ms.items():
                 stages[stage].append(ms)
+        out[name] = {
+            stage: {
+                "p50_ms": round(percentile(v, 0.5), 2),
+                "p95_ms": round(percentile(v, 0.95), 2),
+                "mean_ms": round(statistics.fmean(v), 2),
+            }
+            for stage, v in stages.items()
+        }
+        out[name]["n"] = len(queries)
+    if "window" in ctx.bm25:
+        out |= await measure_bm25_latency(ctx, queries)
+    return out
+
+
+async def measure_bm25_latency(ctx: E3Context, queries: Sequence[LabeledQuery]) -> dict[str, Any]:
+    """Candidate replacement for the Postgres FTS route: in-process BM25 over windows.
+
+    Not on the :class:`Retriever` path yet; timed the same way (BM25 search, then fetch
+    texts from Postgres and cross-encode the top N), to support the latency proposal.
+    """
+    index = ctx.bm25["window"]
+    allowed = np.ones(len(index.meta), dtype=bool)
+    out: dict[str, Any] = {}
+    for depth in (0, *LEXICAL_CE_DEPTHS):
+        name = "bm25:window (in-process)" if depth == 0 else f"bm25+ce@{depth}:window (in-process)"
+        stages: dict[str, list[float]] = defaultdict(list)
+        for i, q in enumerate([*queries[:10], *queries]):
+            t0 = time.perf_counter()
+            hits = index.search(q.query, DEPTH, allowed)
+            t1 = time.perf_counter()
+            timing = {"bm25": (t1 - t0) * 1000}
+            if depth:
+                head = [h.chunk_id for h in hits[:depth]]
+                rows = await store.fetch_chunks(ctx.conn, head)
+                await asyncio.to_thread(
+                    ctx.reranker.score, q.query, [str(rows[c]["text"]) for c in head if c in rows]
+                )
+                timing["rerank"] = (time.perf_counter() - t1) * 1000
+            timing["total"] = sum(timing.values())
+            if i >= 10:  # the first 10 are warm-up
+                for stage, ms in timing.items():
+                    stages[stage].append(ms)
         out[name] = {
             stage: {
                 "p50_ms": round(percentile(v, 0.5), 2),
@@ -379,12 +453,13 @@ async def run_e3(
         reranker = reranker or CrossEncoderReranker()
         ctx = E3Context(conn, encoder, reranker, exact, bm25, texts, params)
         qvecs = encoder.encode([q.query for q in queries])
+        qvecs_prefix = encoder.encode([BGE_QUERY_PREFIX + q.query for q in queries])
 
         # Pass 1: routes for every query. Pass 2: hybrid weights chosen on dev only.
         # Pass 3: cross-encoder scores for the chosen fused order.
         routes: dict[str, Routes] = {}
         for i, q in enumerate(queries):
-            routes[q.qid] = await compute_routes(ctx, q, qvecs[i])
+            routes[q.qid] = await compute_routes(ctx, q, qvecs[i], qvecs_prefix[i])
             if i % 100 == 0:
                 logger.info("routes", extra={"done": i, "of": len(queries)})
         dev = [q for q in queries if q.split == "dev"]
@@ -456,10 +531,23 @@ async def run_e3(
                 for a in arms
                 if a != "hybrid"
             },
+            "vs_default": {
+                a: {
+                    m: paired(test, a, DEFAULT_ARM, m, params)
+                    for m in ("recall@10", "mrr", "ndcg@10")
+                }
+                for a in arms
+                if a != DEFAULT_ARM
+            },
         }
-    ann = {
-        k: round(float(np.mean([o[k] for o in overlaps if k in o])), 4) for k in ("ef100", "ef40")
-    }
+    ann_keys = [f"ef{ef}" for ef in ANN_EFS] + ["serving"]
+    ann = {k: round(float(np.mean([o[k] for o in overlaps if k in o])), 4) for k in ann_keys}
+    ann_diff = paired_difference(
+        np.array([o["serving"] for o in overlaps]),
+        np.array([o[f"ef{params.ef_search}"] for o in overlaps]),
+        n_boot=params.n_boot,
+        seed=params.seed,
+    ).as_dict()
     return {
         "params": asdict(params),
         "corpus": corpus,
@@ -486,10 +574,13 @@ async def run_e3(
             "rrf_k": RRF_K,
             "depth": DEPTH,
             "main_rerank_candidates": MAIN_CE,
+            "default_arm": DEFAULT_ARM,
             "ef_search": params.ef_search,
+            "query_prefix_arms": BGE_QUERY_PREFIX,
         },
         "results": results,
         "ann_recall@10_vs_exact": ann,
+        "ann_serving_minus_limit10": ann_diff,
         "latency": latency,
         "models": {"encoder": encoder.identity, "reranker": reranker.identity},
         "records": records,
@@ -505,19 +596,58 @@ ARM_LABELS = {
     "fts": "Postgres FTS (ts_rank)",
     "dense": "Dense (pgvector HNSW)",
     "hybrid": "Hybrid RRF (FTS + dense)",
-    "hybrid+ce@50": "Hybrid + cross-encoder (top 50)",
+    "dense_exact": "Dense, exact search",
+    "hybrid_bm25_dense": "Hybrid RRF (BM25 + dense)",
 }
-MAIN_ARMS = ("bm25", "fts", "dense", "hybrid", "hybrid+ce@50")
-CHUNK_ARMS = ("fts:window", "dense:window", "hybrid:window", "hybrid+ce@50:window")
-ARM_LABELS["hybrid+ce@50:window"] = "Hybrid + cross-encoder (top 50), windows"
+for _d in CE_DEPTHS:
+    ARM_LABELS[f"hybrid+ce@{_d}"] = f"Hybrid + cross-encoder (top {_d})"
+    ARM_LABELS[f"hybrid+ce@{_d}:window"] = f"Hybrid + cross-encoder (top {_d}), windows"
+for _d in LEXICAL_CE_DEPTHS:
+    ARM_LABELS[f"fts+ce@{_d}:window"] = f"FTS + cross-encoder (top {_d}), windows"
+    ARM_LABELS[f"bm25+ce@{_d}:window"] = f"BM25 + cross-encoder (top {_d}), windows"
+ARM_LABELS[DEFAULT_ARM] += " **(default)**"
+MAIN_ARMS = ("bm25", "fts", "dense", "hybrid", "hybrid+ce@20", "hybrid+ce@50")
+CHUNK_ARMS = (
+    "bm25:window",
+    "fts:window",
+    "dense:window",
+    "hybrid:window",
+    "bm25+ce@20:window",
+    "bm25+ce@50:window",
+    "fts+ce@20:window",
+    "fts+ce@50:window",
+    "hybrid+ce@20:window",
+    "hybrid+ce@50:window",
+    "hybrid+ce@100:window",
+)
+PREFIX_ARMS = (
+    "dense",
+    "dense:prefix",
+    "dense:window",
+    "dense:prefix:window",
+    "hybrid:window",
+    "hybrid:prefix:window",
+    f"hybrid+ce@{PREFIX_CE}:window",
+    f"hybrid+ce@{PREFIX_CE}:prefix:window",
+)
 OTHER_ARMS = (
     "hybrid_bm25_dense",
     "hybrid:no-reviews",
     "hybrid:oracle-category",
-    "hybrid+ce@20",
     "hybrid+ce@100",
     "dense_exact",
-    "dense_hnsw_ef40",
+)
+# Arms compared head to head with the default (owner review of P3a, item 1).
+VS_DEFAULT_ARMS = (
+    "hybrid+ce@20:window",
+    "hybrid+ce@100:window",
+    "fts+ce@20:window",
+    "fts+ce@50:window",
+    "bm25+ce@20:window",
+    "bm25+ce@50:window",
+    "bm25:window",
+    "fts:window",
+    "hybrid+ce@50",
 )
 
 
@@ -532,6 +662,22 @@ def _diff(iv: Mapping[str, float]) -> str:
         return "n/a"
     sig = "" if iv["ci_low"] <= 0 <= iv["ci_high"] else " *"
     return f"{iv['mean']:+.3f} [{iv['ci_low']:+.3f}, {iv['ci_high']:+.3f}]{sig}"
+
+
+def _vs_default_table(res: Mapping[str, Any]) -> list[str]:
+    lines = [
+        "| Arm | Δ Recall@10 | Δ MRR | Δ nDCG@10 |",
+        "|---|---|---|---|",
+    ]
+    for a in VS_DEFAULT_ARMS:
+        d = res["vs_default"].get(a)
+        if not d:
+            continue
+        lines.append(
+            f"| {ARM_LABELS.get(a, a)} | {_diff(d['recall@10'])} | {_diff(d['mrr'])} | "
+            f"{_diff(d['ndcg@10'])} |"
+        )
+    return lines
 
 
 def _table(res: Mapping[str, Any], arms: Sequence[str]) -> list[str]:
@@ -593,7 +739,12 @@ def render_report(
         f"{result['fixed']['ef_search']} were fixed in advance. All numbers below are on **test**.",
         "- Item-level metrics: the chunk list is deduplicated to items in order; strict relevance "
         "is the source item only. 95% bootstrap CIs over queries; Δ columns are paired differences "
-        "against hybrid RRF (`*` = CI excludes 0).",
+        "against hybrid RRF, or against the default where stated (`*` = CI excludes 0).",
+        f"- Default arm: `{result['fixed'].get('default_arm', DEFAULT_ARM)}` (windows, hybrid RRF, "
+        "cross-encoder on the top "
+        f"{result['fixed']['main_rerank_candidates']}). `:prefix` arms encode the query with the "
+        f"bge query instruction from the model card (`{BGE_QUERY_PREFIX.strip()}`); passages are "
+        "encoded without it.",
         "",
     ]
     for name in ("metadata", "heldout"):
@@ -605,9 +756,19 @@ def render_report(
             "",
             *_table(res, MAIN_ARMS),
             "",
-            "Chunking strategy (`window`: 120-word windows, stride 90):",
+            "Chunking strategy (`window`: 120-word windows, stride 90), lexical and hybrid "
+            "pipelines with and without the cross-encoder:",
             "",
             *_table(res, CHUNK_ARMS),
+            "",
+            "Default against the strongest alternatives (paired differences, alternative minus "
+            "default; negative = the default is better):",
+            "",
+            *_vs_default_table(res),
+            "",
+            "bge query instruction (`:prefix`):",
+            "",
+            *_table(res, PREFIX_ARMS),
             "",
             "Other ablations (`kind` chunking): true BM25 fused with dense, no review chunks, an "
             "oracle category filter (the target's level-2 category, FR-K2 filters), reranker "
@@ -617,23 +778,30 @@ def render_report(
             *_table(res, OTHER_ARMS),
             "",
         ]
-        rk = res["arms"]
+        dm = res["arms"][DEFAULT_ARM]
         lines += [
-            "Top-k (hybrid + cross-encoder top 50): Recall@1 "
-            f"{_fmt(rk['hybrid+ce@50']['recall@1'])}, @5 {_fmt(rk['hybrid+ce@50']['recall@5'])}, "
-            f"@10 {_fmt(rk['hybrid+ce@50']['recall@10'])}, @20 "
-            f"{_fmt(rk['hybrid+ce@50']['recall@20'])}.",
-            "Lenient (any edition in the title group counts), hybrid + CE: Recall@10 "
-            f"{_fmt(rk['hybrid+ce@50']['lenient_recall@10'])}, MRR "
-            f"{_fmt(rk['hybrid+ce@50']['lenient_mrr'])}.",
+            f"Top-k (default): Recall@1 {_fmt(dm['recall@1'])}, @5 {_fmt(dm['recall@5'])}, "
+            f"@10 {_fmt(dm['recall@10'])}, @20 {_fmt(dm['recall@20'])}.",
+            "Lenient (any edition in the title group counts), default: Recall@10 "
+            f"{_fmt(dm['lenient_recall@10'])}, MRR {_fmt(dm['lenient_mrr'])}.",
             "",
         ]
     ann = result["ann_recall@10_vs_exact"]
+    curve = ", ".join(f"{k[2:]}: {v:.3f}" for k, v in ann.items() if k.startswith("ef"))
+    sd = result.get("ann_serving_minus_limit10", {})
     lines += [
         "## HNSW vs exact search",
         "",
-        f"Overlap of the top-10 chunks with exact cosine search (test queries, `kind`): "
-        f"ef_search 100: {ann['ef100']:.3f}, ef_search 40: {ann['ef40']:.3f}.",
+        "Share of the exact top-10 chunks (cosine, `kind`, test queries) that HNSW returns, by "
+        f"`hnsw.ef_search`, querying `LIMIT 10`: {curve}.",
+        "",
+        f"As served (ef_search {result['fixed']['ef_search']}, `LIMIT {result['fixed']['depth']}`, "
+        f"iterative scan `relaxed_order`, top 10 of the re-sorted rows): {ann['serving']:.3f} "
+        f"(paired difference to `LIMIT 10`: {_diff(sd)}). With iterative scan on, a `LIMIT` above "
+        "`ef_search` makes pgvector run extra scan rounds until it has enough rows, so a low "
+        "`ef_search` with `LIMIT 100` explores more of the graph than its name suggests. The P3a "
+        "report compared ef_search 40 and 100 both at `LIMIT 100`, which is why 40 looked better "
+        "(0.912 vs 0.899); at equal `LIMIT` recall rises with ef_search, as expected.",
         "",
         "## Latency per stage",
         "",
@@ -641,12 +809,12 @@ def render_report(
         "same "
         "machine; CPU only. Milliseconds, p50 / p95.",
         "",
-        "| Pipeline | embed | fts | ann | fuse | rerank | total |",
-        "|---|---|---|---|---|---|---|",
+        "| Pipeline | embed | fts | ann | bm25 | fuse | rerank | total |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for name, stages in result["latency"].items():
         cells = []
-        for st in ("embed", "fts", "ann", "fuse", "rerank", "total"):
+        for st in ("embed", "fts", "ann", "bm25", "fuse", "rerank", "total"):
             v = stages.get(st)
             cells.append(f"{v['p50_ms']:.1f} / {v['p95_ms']:.1f}" if v else "—")
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
